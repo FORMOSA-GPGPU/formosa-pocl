@@ -30,7 +30,7 @@ set(KERNEL_SOURCES ${SOURCES_GENERIC} ${FORMOSA_MATH_SOURCES})
 foreach(FILE printf.c printf_base.c get_local_id.c get_local_size.c get_group_id.c
     get_global_size.c get_num_groups.c get_work_dim.c get_global_id.c
     get_global_offset.c get_linear_id.cl barrier.ll erf.cl erfc.cl fdim.cl
-    nextafter.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
+    nextafter.cl normalize.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
     log1p.cl sinpi.cl cospi.cl tanpi.cl expm1.cl hypot.cl ilogb.cl logb.cl modf.cl
     remainder.cl remquo.cl tgamma.cl)
   list(REMOVE_ITEM KERNEL_SOURCES "${FILE}")
@@ -44,6 +44,7 @@ foreach(FILE get_local_id.cl get_local_size.cl get_group_id.cl get_global_size.c
 endforeach()
 
 list(APPEND KERNEL_SOURCES
+  "libclc/normalize.cl"
   "libclc/vtables_fp32.cl"
   "libclc/vtables_fp64.cl"
   "libclc-pocl/fdim.cl"
