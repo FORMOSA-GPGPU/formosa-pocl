@@ -50,7 +50,8 @@ set(C_PROGRAMS_TO_BUILD test_clFinish test_clGetDeviceInfo test_clGetEventInfo
   test_remote_discovery test_dbk_color_convert)
 
 if(ENABLE_FORMOSA)
-  list(APPEND C_PROGRAMS_TO_BUILD test_formosa_extension_discovery)
+  list(APPEND C_PROGRAMS_TO_BUILD test_formosa_extension_discovery
+       test_formosa_flush_progress)
 endif()
 
 if(HAVE_ONNXRT)
@@ -164,6 +165,8 @@ add_test(NAME "runtime/test_compile_n_link" COMMAND "test_compile_n_link")
 if(ENABLE_FORMOSA)
   add_test(NAME "runtime/test_formosa_extension_discovery"
            COMMAND "test_formosa_extension_discovery")
+  add_test(NAME "runtime/test_formosa_flush_progress"
+           COMMAND "test_formosa_flush_progress")
 endif()
 
 if(HAVE_LIBJPEG_TURBO)

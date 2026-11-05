@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 void formosa_mark_unavailable(void);
+/* Wait for the oldest pending copy and complete its event; returns whether
+ * one was pending.  Only a host thread inside an OpenCL call calls this. */
+cl_bool formosa_retire_pending_copy(void);
 #ifdef __cplusplus
 }
 #endif
@@ -66,12 +69,9 @@ typedef struct {
   /* Lock for compile operations */
   pocl_lock_t compile_lock;
 
-  /* Completion adapter for asynchronous H2D/D2H/D2D commands. */
+  /* Asynchronous H2D/D2H/D2D commands awaiting completion, oldest first.
+   * Only a host thread that waits on the device polls them. */
   pocl_lock_t copy_lock;
-  pocl_cond_t copy_cond;
-  pocl_thread_t copy_thread;
-  cl_bool copy_thread_stop;
-  cl_bool copy_thread_started;
   formosa_pending_copy_t *copy_pending;
   formosa_pending_copy_t *copy_pending_tail;
 
