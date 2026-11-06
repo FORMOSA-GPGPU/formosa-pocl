@@ -23,6 +23,7 @@ typedef struct {
   size_t num_args;
   size_t size;
   size_t alignment;
+  cl_bool uses_subgroup_scratch;
   formosa_kernel_arg_layout_t *args;
 } formosa_kernel_layout_t;
 

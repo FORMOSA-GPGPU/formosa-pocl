@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "pocl_debug.h"
+#include "pocl_llvm_api.h"
 
 #if LLVM_MAJOR >= 17
 #include <llvm/Transforms/IPO/Internalize.h>
@@ -275,6 +276,7 @@ int createArgumentLayout(llvm::Function *F, llvm::Module *M,
     Offset += Slot.size;
   }
   Layout.size = Offset - ArgBufferOffset;
+  Layout.uses_subgroup_scratch = F->hasFnAttribute("formosa-subgroup-scratch");
   return CL_SUCCESS;
 }
 
@@ -455,6 +457,29 @@ char *convertToCharArray(const llvm::SmallVector<std::string, 8> &Names) {
 }
 
 }  // namespace
+
+int pocl_fsa_run_passes_on_program(cl_program program, unsigned device_i) {
+  {
+    auto *ctx =
+        static_cast<PoclLLVMContextData *>(program->context->llvm_context_data);
+    POCL_LOCK(ctx->Lock);
+    auto *module = static_cast<llvm::Module *>(program->llvm_irs[device_i]);
+    llvm::SmallVector<llvm::Function *, 8> callers;
+    if (auto *scratch = module->getFunction("__pocl_formosa_subgroup_scratch"))
+      callers.push_back(scratch);
+    // Preserve scratch use before inlining removes the helper calls.
+    while (!callers.empty()) {
+      auto *function = callers.pop_back_val();
+      if (function->hasFnAttribute("formosa-subgroup-scratch")) continue;
+      function->addFnAttr("formosa-subgroup-scratch");
+      for (auto *user : function->users())
+        if (auto *call = llvm::dyn_cast<llvm::CallBase>(user))
+          callers.push_back(call->getFunction());
+    }
+    POCL_UNLOCK(ctx->Lock);
+  }
+  return pocl_llvm_run_passes_on_program(program, device_i);
+}
 
 int pocl_fsa_build_kernel(void *LLVMModule, char *BitcodePath,
                           formosa_program_data_t *ProgramData) {
