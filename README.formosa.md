@@ -17,9 +17,11 @@ cmake --build build --target install
 `FORMOSA_SOURCE_DIR` must point to a FORMOSA source tree containing `flake.nix`.
 PoCL does not infer this path from the checkout layout.
 
-PoCL links the installed `Formosa::formosa-hal.lv` CMake target. By default it
-uses the FORMOSA SDK from the Nix shell. To use a locally installed FORMOSA SDK,
-set `FORMOSA_INSTALL_PREFIX` in `.envrc.local`, then run `direnv reload`.
+PoCL links the installed `Formosa::formosa-hal` CMake target, which reaches the
+device through the REAL backend `FORMOSA_REAL` names at run time (`lv` by
+default, or `pci` on Linux). By default it uses the FORMOSA SDK from the Nix
+shell. To use a locally installed FORMOSA SDK, set `FORMOSA_INSTALL_PREFIX` in
+`.envrc.local`, then run `direnv reload`.
 
 `FORMOSA_INSTALL_PREFIX` is an install prefix, not a source directory. Build and
 install FORMOSA first; the prefix must contain
