@@ -36,8 +36,8 @@ void _CL_OVERLOADABLE work_group_barrier(cl_mem_fence_flags flags,
 
 void _CL_OVERLOADABLE _CL_CONVERGENT
 sub_group_barrier(cl_mem_fence_flags flags) {
-  // The instruction drains both memory domains; the clobber orders the compiler.
-  __asm__ volatile("fsa.bar 0, 1" ::: "memory");
+  // The instruction drains both memory domains.
+  __builtin_riscv_fsa_barrier(0, 1);
 }
 
 void _CL_OVERLOADABLE _CL_CONVERGENT
