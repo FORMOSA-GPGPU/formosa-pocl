@@ -33,3 +33,14 @@ void _CL_OVERLOADABLE work_group_barrier(cl_mem_fence_flags flags,
                                          memory_scope scope) {
   barrier(flags);
 }
+
+void _CL_OVERLOADABLE _CL_CONVERGENT
+sub_group_barrier(cl_mem_fence_flags flags) {
+  // The instruction drains both memory domains.
+  __builtin_riscv_fsa_barrier(0, 1);
+}
+
+void _CL_OVERLOADABLE _CL_CONVERGENT
+sub_group_barrier(cl_mem_fence_flags flags, memory_scope scope) {
+  sub_group_barrier(flags);
+}

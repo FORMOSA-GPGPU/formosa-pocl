@@ -530,6 +530,13 @@ cl_int pocl_formosa_reinit(unsigned j, cl_device_id device,
   return CL_SUCCESS;
 }
 
+static size_t formosa_subgroup_scratch_size(
+    cl_device_id device, const formosa_kernel_layout_t *layout) {
+  return layout->uses_subgroup_scratch
+             ? device->max_work_group_size * sizeof(cl_ulong)
+             : 0;
+}
+
 /* Execute an NDRange on Formosa. Returns an OpenCL error code; does not
  * update the command event (the Formosa scheduler does that). */
 static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
@@ -610,7 +617,7 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
 
   // Align each local block to MAX_EXTENDED_ALIGNMENT: the explicit __local
   // arguments first, then the automatic locals.
-  uint64_t local_mem_size = 0;  // total local memory size, padding included
+  uint64_t local_mem_size = formosa_subgroup_scratch_size(cmd->device, layout);
   for (size_t i = 0; i < layout->num_args; ++i) {
     size_t block_size;
     if (i < meta->num_args) {
@@ -1018,9 +1025,10 @@ static void formosa_free_program_data(formosa_program_data_t *pdata) {
 /* CL_KERNEL_LOCAL_MEM_SIZE adds only the explicit __local argument sizes to
  * this value, so include the most padding formosa_run_kernel can add. */
 static void formosa_setup_local_mem_size(pocl_kernel_metadata_t *meta,
-                                         cl_uint device_i) {
+                                         cl_uint device_i,
+                                         size_t scratch_size) {
   if (meta->devices == NULL) return;
-  uint64_t size = 0;
+  uint64_t size = scratch_size;
   for (cl_uint i = 0; i < meta->num_locals; ++i) {
     size =
         pocl_align_value(size, MAX_EXTENDED_ALIGNMENT) + meta->local_sizes[i];
@@ -1030,7 +1038,8 @@ static void formosa_setup_local_mem_size(pocl_kernel_metadata_t *meta,
   for (cl_uint i = 0; i < meta->num_args; ++i) {
     if (ARG_IS_LOCAL(meta->arg_info[i])) ++padded_args;
   }
-  if (padded_args != 0 && meta->num_locals == 0) --padded_args;
+  if (padded_args != 0 && meta->num_locals == 0 && scratch_size == 0)
+    --padded_args;
   meta->devices[device_i].local_mem_size =
       size + padded_args * (MAX_EXTENDED_ALIGNMENT - 1);
 }
@@ -1044,7 +1053,7 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
   POCL_LOCK(ddata->compile_lock);
 
-  int err = pocl_llvm_run_passes_on_program(program, device_i);
+  int err = pocl_fsa_run_passes_on_program(program, device_i);
   if (err != CL_SUCCESS) {
     POCL_MSG_ERR("LLVM passes failed for program\n");
     goto POST_BUILD_PROGRAM_FINALLY;
@@ -1070,8 +1079,15 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
 
   // setup_kernel_metadata ran before this hook.
-  for (size_t i = 0; i < program->num_kernels; ++i) {
-    formosa_setup_local_mem_size(&program->kernel_meta[i], device_i);
+  const char *name = pdata->kernel_names;
+  for (int i = 0; i < pdata->num_kernels; ++i) {
+    size_t scratch_size =
+        formosa_subgroup_scratch_size(dev, &pdata->kernel_layouts[i]);
+    for (size_t j = 0; j < program->num_kernels; ++j)
+      if (strcmp(program->kernel_meta[j].name, name) == 0)
+        formosa_setup_local_mem_size(&program->kernel_meta[j], device_i,
+                                     scratch_size);
+    name += strlen(name) + 1;
   }
 
 POST_BUILD_PROGRAM_FINALLY:
