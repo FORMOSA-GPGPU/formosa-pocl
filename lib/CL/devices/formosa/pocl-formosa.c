@@ -1428,10 +1428,10 @@ static void formosa_enqueue_pending_copy(pocl_formosa_data_t *dd,
  * later requests would depend on host scheduling; on a simulated device with a
  * synchronous host agent, that makes cycle counts vary between identical runs.
  *
- * As a consequence, clFlush and a notification that submits a command, such as
- * clSetUserEventStatus, return only after the pending copies complete, which
- * lets the commands queued behind them reach the device; kernels already run to
- * completion in the scheduler. */
+ * As a consequence, clFlush of a queue with outstanding commands and a
+ * notification that submits a command, such as clSetUserEventStatus, return
+ * only after the pending copies complete, which lets the commands queued behind
+ * them reach the device; kernels already run to completion in the scheduler. */
 static cl_bool formosa_retire_oldest_copy(pocl_formosa_data_t *dd) {
   POCL_LOCK(dd->copy_lock);
   formosa_pending_copy_t *pending = dd->copy_pending;
@@ -1723,6 +1723,16 @@ void pocl_formosa_flush(cl_device_id device, cl_command_queue cq) {
   POCL_LOCK(dd->cq_lock);
   formosa_command_scheduler(dd);
   POCL_UNLOCK(dd->cq_lock);
+
+  /* A queue without outstanding commands has nothing to drive forward.
+   * Context teardown flushes its hidden queues, which are empty by then, while
+   * holding pocl_context_handling_lock; retiring there could complete another
+   * context's command, whose release would take that lock again on this
+   * thread. */
+  POCL_LOCK_OBJ(cq);
+  const cl_bool idle = cq->command_count == 0;
+  POCL_UNLOCK_OBJ(cq);
+  if (idle) return;
 
   formosa_retire_pending_copies(dd);
 }

@@ -16,7 +16,7 @@
 #define CHAIN_LENGTH 1000
 #define CHAIN_STACK_BYTES (64 * 1024)
 
-static const char *const kernel_source =
+static const char *kernel_source =
     "kernel void increment(global const int *src, global int *dst) {\n"
     "  dst[get_global_id(0)] = src[get_global_id(0)] + 1;\n"
     "}\n";
@@ -248,6 +248,61 @@ static int setup(fixture_t *f, cl_device_id device) {
   return err != CL_SUCCESS;
 }
 
+static atomic_int context_released;
+
+static void *release_context(void *context) {
+  clReleaseContext((cl_context)context);
+  atomic_store(&context_released, 1);
+  return NULL;
+}
+
+/* Releasing a context flushes its hidden queue while PoCL holds its global
+ * context lock.  That flush must not complete another context's commands: the
+ * kernel below owns the last kernel and program references, so completing it
+ * releases its context, which takes the same lock. */
+static int test_release_other_context(cl_device_id device) {
+  fixture_t f;
+  memset(&f, 0, sizeof(f));
+  cl_int err;
+  cl_context other = clCreateContext(NULL, 1, &device, NULL, NULL, &err);
+  if (err != CL_SUCCESS || setup(&f, device) != 0) {
+    printf("[FAIL] release other context: setup\n");
+    return 1;
+  }
+  if (enqueue_write(&f, 5000) != CL_SUCCESS ||
+      enqueue_kernel(&f, NULL) != CL_SUCCESS) {
+    printf("[FAIL] release other context: enqueue\n");
+    return 1;
+  }
+  clReleaseKernel(f.kernel);
+
+  pthread_t thread;
+  atomic_store(&context_released, 0);
+  if (pthread_create(&thread, NULL, release_context, other) != 0) {
+    printf("[FAIL] release other context: thread\n");
+    return 1;
+  }
+  const double deadline = now_seconds() + TIMEOUT_SECONDS;
+  while (!atomic_load(&context_released) && now_seconds() < deadline)
+    usleep(1000);
+  if (!atomic_load(&context_released)) {
+    printf("[FAIL] release other context: clReleaseContext did not return "
+           "within %d s\n",
+           TIMEOUT_SECONDS);
+    /* The stuck thread holds PoCL's locks, so exit handlers could hang. */
+    fflush(stdout);
+    _exit(1);
+  }
+  pthread_join(thread, NULL);
+
+  const int failed = check_dst(&f, 1, "release other context");
+  clReleaseMemObject(f.dst);
+  clReleaseMemObject(f.src);
+  clReleaseCommandQueue(f.queue);
+  clReleaseContext(f.context);
+  return failed;
+}
+
 /* Returns whether the device exposes the Formosa extension. */
 static int is_formosa_device(cl_device_id device) {
   char extensions[4096];
@@ -284,6 +339,7 @@ int main(void) {
   if (test_callback_only(&fixture) != 0) return 1;
   if (test_user_event(&fixture) != 0) return 1;
   if (test_long_chain(&fixture) != 0) return 1;
+  if (test_release_other_context(device) != 0) return 1;
 
   clReleaseKernel(fixture.kernel);
   clReleaseMemObject(fixture.dst);
