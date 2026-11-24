@@ -38,7 +38,6 @@ static cl_int formosa_copy_buf(void *data, pocl_mem_identifier *dst_mem_id,
                                size_t src_offset, size_t size);
 cl_int pocl_formosa_alloc_subbuffer(cl_device_id device, cl_mem sub_buf);
 void pocl_formosa_free_subbuffer(cl_device_id device, cl_mem sub_buf);
-static void *formosa_copy_completion_thread(void *arg);
 static cl_int formosa_submit_read_buf(void *data, void *__restrict__ host_ptr,
                                       pocl_mem_identifier *src_mem_id,
                                       cl_mem src_buf, size_t offset,
@@ -399,7 +398,6 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
   POCL_INIT_LOCK(dd->compile_lock);
   POCL_INIT_LOCK(dd->cq_lock);
   POCL_INIT_LOCK(dd->copy_lock);
-  POCL_INIT_COND(dd->copy_cond);
 
   device->data = dd;
   device->available = &formosa_available;
@@ -412,7 +410,6 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
     formosa_available = CL_FALSE;
     POCL_DESTROY_LOCK(dd->compile_lock);
     POCL_DESTROY_LOCK(dd->cq_lock);
-    POCL_DESTROY_COND(dd->copy_cond);
     POCL_DESTROY_LOCK(dd->copy_lock);
     POCL_MEM_FREE(dd);
     device->data = NULL;
@@ -438,9 +435,6 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
   device->mem_base_addr_align = MAX_EXTENDED_ALIGNMENT;
 
   formosa_init_subgroup_info(device, dd, &description);
-  dd->copy_thread_stop = CL_FALSE;
-  dd->copy_thread_started = CL_TRUE;
-  POCL_CREATE_THREAD(dd->copy_thread, formosa_copy_completion_thread, dd);
   formosa_owned_device = device;
   if (!formosa_atexit_registered) {
     atexit(formosa_finish_fn);
@@ -455,14 +449,6 @@ cl_int pocl_formosa_uninit(unsigned j, cl_device_id device) {
   if (dd == NULL) return CL_SUCCESS;
   if (formosa_owned_device == device) formosa_owned_device = NULL;
 
-  if (dd->copy_thread_started) {
-    POCL_LOCK(dd->copy_lock);
-    dd->copy_thread_stop = CL_TRUE;
-    POCL_BROADCAST_COND(dd->copy_cond);
-    POCL_UNLOCK(dd->copy_lock);
-    POCL_JOIN_THREAD(dd->copy_thread);
-    dd->copy_thread_started = CL_FALSE;
-  }
   while (dd->copy_pending != NULL) {
     formosa_pending_copy_t *pending = dd->copy_pending;
     dd->copy_pending = pending->next;
@@ -474,7 +460,6 @@ cl_int pocl_formosa_uninit(unsigned j, cl_device_id device) {
 
   POCL_DESTROY_LOCK(dd->compile_lock);
   POCL_DESTROY_LOCK(dd->cq_lock);
-  POCL_DESTROY_COND(dd->copy_cond);
   POCL_DESTROY_LOCK(dd->copy_lock);
   if (fsa_hal_cleanup() != 0) {
     POCL_MSG_ERR("pocl_formosa_uninit: HAL cleanup failed\n");
@@ -502,14 +487,12 @@ cl_int pocl_formosa_reinit(unsigned j, cl_device_id device,
   POCL_INIT_LOCK(dd->compile_lock);
   POCL_INIT_LOCK(dd->cq_lock);
   POCL_INIT_LOCK(dd->copy_lock);
-  POCL_INIT_COND(dd->copy_cond);
 
   int err = fsa_hal_init(&description);
   if (err != 0) {
     formosa_available = CL_FALSE;
     POCL_DESTROY_LOCK(dd->compile_lock);
     POCL_DESTROY_LOCK(dd->cq_lock);
-    POCL_DESTROY_COND(dd->copy_cond);
     POCL_DESTROY_LOCK(dd->copy_lock);
     POCL_MEM_FREE(dd);
     POCL_MSG_ERR("pocl_formosa_reinit: HAL initialization failed (%d)\n", err);
@@ -519,9 +502,6 @@ cl_int pocl_formosa_reinit(unsigned j, cl_device_id device,
   formosa_init_subgroup_info(device, dd, &description);
   device->data = dd;
   formosa_available = CL_TRUE;
-  dd->copy_thread_stop = CL_FALSE;
-  dd->copy_thread_started = CL_TRUE;
-  POCL_CREATE_THREAD(dd->copy_thread, formosa_copy_completion_thread, dd);
   formosa_owned_device = device;
   if (!formosa_atexit_registered) {
     atexit(formosa_finish_fn);
@@ -1472,16 +1452,75 @@ static void formosa_enqueue_pending_copy(pocl_formosa_data_t *dd,
   POCL_LOCK(dd->copy_lock);
   /* The Formosa command stream is globally in-order, so append records in
    * submission order.  Firmware serializes the actual copy phases, while
-   * PoCL may keep submitting later commands and let the completion worker
-   * retire records independently. */
+   * PoCL may keep submitting later commands; a host thread inside an OpenCL
+   * call retires the records later. */
   pending->next = NULL;
   if (dd->copy_pending_tail != NULL)
     dd->copy_pending_tail->next = pending;
   else
     dd->copy_pending = pending;
   dd->copy_pending_tail = pending;
-  POCL_SIGNAL_COND(dd->copy_cond);
   POCL_UNLOCK(dd->copy_lock);
+}
+
+/* Pending copies are polled only by a host thread inside an OpenCL call
+ * (clFlush, which clFinish and clWaitForEvents start with, or a submit that
+ * needs a completion slot), never by a background worker.  A worker would poll
+ * while the application thread runs host code, so the device-visible timing of
+ * later requests would depend on host scheduling; on a simulated device with a
+ * synchronous host agent, that makes cycle counts vary between identical runs.
+ *
+ * As a consequence, clFlush and a notification that submits a command, such as
+ * clSetUserEventStatus, return only after the pending copies complete, which
+ * lets the commands queued behind them reach the device; kernels already run to
+ * completion in the scheduler. */
+static cl_bool formosa_retire_oldest_copy(pocl_formosa_data_t *dd) {
+  POCL_LOCK(dd->copy_lock);
+  formosa_pending_copy_t *pending = dd->copy_pending;
+  if (pending != NULL) {
+    dd->copy_pending = pending->next;
+    if (dd->copy_pending == NULL) dd->copy_pending_tail = NULL;
+  }
+  POCL_UNLOCK(dd->copy_lock);
+  if (pending == NULL) return CL_FALSE;
+
+  FsaCompletionResult completion_result = FSA_COMPLETION_RESULT_PENDING;
+  const FsaCompletionWaitStatus wait_status =
+      fsa_wait_completion(pending->token, 0, &completion_result);
+  if (wait_status == kFsaCompletionWaitTransportError)
+    formosa_mark_unavailable();
+  const cl_int event_status =
+      wait_status == kFsaCompletionWaitSuccess
+          ? formosa_memory_copy_outcome_to_cl(completion_result)
+          : CL_DEVICE_NOT_AVAILABLE;
+  formosa_finish_command(pending->node->sync.event.event, event_status,
+                         "Event Memory Copy            ",
+                         "Formosa Memory Copy");
+  /* fsa_wait_completion releases a terminal token before returning. */
+  formosa_release_pending_staging(pending);
+  POCL_MEM_FREE(pending);
+  return CL_TRUE;
+}
+
+cl_bool formosa_retire_pending_copy(void) {
+  if (formosa_owned_device == NULL || formosa_owned_device->data == NULL)
+    return CL_FALSE;
+  return formosa_retire_oldest_copy(
+      (pocl_formosa_data_t *)formosa_owned_device->data);
+}
+
+static void formosa_retire_pending_copies(pocl_formosa_data_t *dd) {
+  /* Completing an event can release its queue, which flushes again, or submit
+   * the next copy.  Leave the remaining copies to the outermost call, so a long
+   * chain of queued copies cannot grow the stack. */
+  static __thread cl_bool retiring = CL_FALSE;
+  if (retiring) return;
+  retiring = CL_TRUE;
+  cl_bool retired;
+  do {
+    retired = formosa_retire_oldest_copy(dd);
+  } while (retired);
+  retiring = CL_FALSE;
 }
 
 static void formosa_submit_memory_copy_command(pocl_formosa_data_t *dd,
@@ -1687,60 +1726,6 @@ static void formosa_command_scheduler(pocl_formosa_data_t *dd) {
   }
 }
 
-static void *formosa_copy_completion_thread(void *arg) {
-  pocl_formosa_data_t *dd = (pocl_formosa_data_t *)arg;
-  while (1) {
-    formosa_pending_copy_t *finished = NULL;
-    FsaCompletionResult completion_result = FSA_COMPLETION_RESULT_PENDING;
-    FsaCompletionWaitStatus wait_status = kFsaCompletionWaitTimeout;
-
-    POCL_LOCK(dd->copy_lock);
-    while (!dd->copy_thread_stop && dd->copy_pending == NULL)
-      POCL_WAIT_COND(dd->copy_cond, dd->copy_lock);
-    if (dd->copy_thread_stop) {
-      POCL_UNLOCK(dd->copy_lock);
-      break;
-    }
-
-    formosa_pending_copy_t *candidate = dd->copy_pending;
-    POCL_UNLOCK(dd->copy_lock);
-
-    if (candidate != NULL)
-      wait_status =
-          fsa_wait_completion(candidate->token, 100, &completion_result);
-
-    if (wait_status != kFsaCompletionWaitTimeout) {
-      POCL_LOCK(dd->copy_lock);
-      if (dd->copy_pending == candidate) {
-        dd->copy_pending = candidate->next;
-        if (dd->copy_pending == NULL) dd->copy_pending_tail = NULL;
-        finished = candidate;
-      }
-      POCL_UNLOCK(dd->copy_lock);
-      if (wait_status == kFsaCompletionWaitTransportError)
-        formosa_mark_unavailable();
-    }
-
-    if (finished != NULL) {
-      const cl_int event_status =
-          wait_status == kFsaCompletionWaitSuccess
-              ? formosa_memory_copy_outcome_to_cl(completion_result)
-              : CL_DEVICE_NOT_AVAILABLE;
-      formosa_finish_command(finished->node->sync.event.event, event_status,
-                             "Event Memory Copy            ",
-                             "Formosa Memory Copy");
-      /* fsa_wait_completion releases a terminal token before returning. */
-      formosa_release_pending_staging(finished);
-      POCL_MEM_FREE(finished);
-
-      POCL_LOCK(dd->cq_lock);
-      formosa_command_scheduler(dd);
-      POCL_UNLOCK(dd->cq_lock);
-    }
-  }
-  return NULL;
-}
-
 void pocl_formosa_submit(_cl_command_node *node, cl_command_queue cq) {
   pocl_formosa_data_t *dd = node->device->data;
 
@@ -1774,7 +1759,10 @@ void pocl_formosa_join(cl_device_id device, cl_command_queue cq) {
     const cl_bool done = cq->command_count == 0;
     POCL_UNLOCK_OBJ(cq);
     if (done) return;
-    usleep(1000);
+    /* Without a pending copy, the queue waits on other host events, so there
+     * is no device work to poll. */
+    const cl_bool retired = formosa_retire_oldest_copy(dd);
+    if (!retired) usleep(1000);
   }
 }
 
@@ -1785,6 +1773,8 @@ void pocl_formosa_flush(cl_device_id device, cl_command_queue cq) {
   POCL_LOCK(dd->cq_lock);
   formosa_command_scheduler(dd);
   POCL_UNLOCK(dd->cq_lock);
+
+  formosa_retire_pending_copies(dd);
 }
 
 void pocl_formosa_notify(cl_device_id device, cl_event event,
@@ -1827,8 +1817,9 @@ void pocl_formosa_notify(cl_device_id device, cl_event event,
       CDL_PREPEND(dd->ready_list, node);
       POCL_UNLOCK_OBJ(event);
       formosa_command_scheduler(dd);
-      POCL_LOCK_OBJ(event);
       POCL_UNLOCK(dd->cq_lock);
+      formosa_retire_pending_copies(dd);
+      POCL_LOCK_OBJ(event);
     }
   }
 }

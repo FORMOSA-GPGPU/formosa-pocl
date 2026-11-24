@@ -42,8 +42,15 @@ releaseCommandQueue (cl_command_queue command_queue, int user_ref)
       // if the reference count is still nonzero after releasing
       if (command_queue->user_refcount == 0
           && command_queue->device->ops->flush)
-        command_queue->device->ops->flush (command_queue->device,
-                                           command_queue);
+        {
+          /* Flush unlocked: a driver may complete this queue's commands
+           * there, which locks the queue.  Our pocl_refcount keeps it
+           * alive. */
+          POCL_UNLOCK_OBJ (command_queue);
+          command_queue->device->ops->flush (command_queue->device,
+                                             command_queue);
+          POCL_LOCK_OBJ (command_queue);
+        }
     }
   int new_refcount = --command_queue->pocl_refcount;
 

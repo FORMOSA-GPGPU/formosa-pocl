@@ -248,7 +248,9 @@ FsaCommandSubmitStatus pocl_fsa_submit_with_backpressure(
       formosa_mark_unavailable();
       return kFsaCommandSubmitTransportError;
     }
-    usleep(1000);
+    /* Copies keep their completion slots until a host thread retires them. */
+    const cl_bool retired = formosa_retire_pending_copy();
+    if (!retired) usleep(1000);
   }
 }
 
