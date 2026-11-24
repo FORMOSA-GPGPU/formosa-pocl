@@ -9,6 +9,8 @@ extern "C" {
 
 #include <stdint.h>
 
+int pocl_fsa_run_passes_on_program(cl_program program, unsigned device_i);
+
 /**
  * Generate kernel trampolines and write the LLVM module to bitcode.
  * @param LLVMModule The LLVM module to transform.

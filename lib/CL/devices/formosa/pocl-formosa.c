@@ -163,6 +163,7 @@ void pocl_formosa_init_device_ops(struct pocl_device_ops *ops) {
   ops->build_source = pocl_driver_build_source;
   ops->link_program = pocl_driver_link_program;
   ops->build_binary = pocl_driver_build_binary;
+  ops->count_kernels = pocl_driver_count_kernels;
   ops->setup_metadata = pocl_driver_setup_metadata;
   ops->supports_binary = pocl_driver_supports_binary;
   ops->build_builtin = pocl_driver_build_opencl_builtins;
@@ -381,10 +382,11 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
 #if defined(ENABLE_SPIRV)
   device->supported_spir_v_versions =
       "SPIR-V_1.5 SPIR-V_1.4 SPIR-V_1.3 SPIR-V_1.2 SPIR-V_1.1 SPIR-V_1.0";
-  device->supported_spirv_extensions = "+SPV_KHR_no_integer_wrap_decoration";
+  device->supported_spirv_extensions =
+      "+SPV_KHR_no_integer_wrap_decoration,+SPV_KHR_shader_clock";
 #endif
 
-  pocl_setup_opencl_c_with_version(device, CL_TRUE);
+  pocl_setup_opencl_c_with_version(device);
   pocl_setup_features_with_version(device);
   pocl_setup_extensions_with_version(device);
   pocl_setup_ils_with_version(device);
@@ -430,7 +432,7 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
   device->max_work_item_sizes[1] = max_work_group_size;
   device->max_work_item_sizes[2] = max_work_group_size;
   device->max_compute_units = description.num_cores;
-  device->mem_base_addr_align = 128;  // TODO: determine this
+  device->mem_base_addr_align = MAX_EXTENDED_ALIGNMENT;
 
   formosa_init_subgroup_info(device, dd, &description);
   formosa_owned_device = device;
@@ -508,6 +510,13 @@ cl_int pocl_formosa_reinit(unsigned j, cl_device_id device,
   return CL_SUCCESS;
 }
 
+static size_t formosa_subgroup_scratch_size(
+    cl_device_id device, const formosa_kernel_layout_t *layout) {
+  return layout->uses_subgroup_scratch
+             ? device->max_work_group_size * sizeof(cl_ulong)
+             : 0;
+}
+
 /* Execute an NDRange on Formosa. Returns an OpenCL error code; does not
  * update the command event (the Formosa scheduler does that). */
 static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
@@ -543,7 +552,8 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
 
   formosa_program_data_t *pdata =
       (formosa_program_data_t *)program->data[device_i];
-  formosa_kernel_data_t *kdata = (formosa_kernel_data_t *)meta->data[device_i];
+  formosa_kernel_data_t *kdata =
+      (formosa_kernel_data_t *)meta->devices[device_i].driver_data;
   if (pdata == NULL || kdata == NULL || pdata->kernel_layouts == NULL) {
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
     goto FAIL;
@@ -565,9 +575,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   const size_t printf_meta_size = pdata->arg_buffer_offset;
   const uint32_t has_printf_meta = printf_meta_size != 0;
 
-  // calculate kernel arguments buffer size
-  uint64_t local_mem_size = 0;  // total local memory size
-
   // kernel arguments buffer size
   // it contains:
   // 0. optional PoCL device-side printf metadata consumed by firmware/CP
@@ -577,17 +584,42 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   size_t image_count = 0;
 
   for (int i = 0; i < meta->num_args; ++i) {
-    struct pocl_argument *al = &(cmd->command.run.arguments[i]);
-    if (ARG_IS_LOCAL(meta->arg_info[i])) {
-      local_mem_size += al->size;
-    } else if (meta->arg_info[i].type == POCL_ARG_TYPE_IMAGE) {
-      ++image_count;
-    }
+    if (meta->arg_info[i].type == POCL_ARG_TYPE_IMAGE) ++image_count;
   }
 
-  // local buffers
-  for (int i = 0; i < meta->num_locals; ++i) {
-    local_mem_size += meta->local_sizes[i];
+  // allocate arguments host buffer
+  host_kargs_base_ptr = (uint8_t *)malloc(kargs_buffer_size);
+  if (host_kargs_base_ptr == NULL) {
+    errcode = CL_OUT_OF_HOST_MEMORY;
+    goto FAIL;
+  }
+  memset(host_kargs_base_ptr, 0, kargs_buffer_size);
+
+  // Align each local block to MAX_EXTENDED_ALIGNMENT: the explicit __local
+  // arguments first, then the automatic locals.
+  uint64_t local_mem_size = formosa_subgroup_scratch_size(cmd->device, layout);
+  for (size_t i = 0; i < layout->num_args; ++i) {
+    size_t block_size;
+    if (i < meta->num_args) {
+      if (!ARG_IS_LOCAL(meta->arg_info[i])) continue;
+      block_size = cmd->command.run.arguments[i].size;
+    } else {
+      block_size = meta->local_sizes[i - meta->num_args];
+    }
+    uint64_t local_mem_offset =
+        pocl_align_value(local_mem_size, MAX_EXTENDED_ALIGNMENT);
+    memcpy(host_kargs_base_ptr + printf_meta_size + layout->args[i].offset,
+           &local_mem_offset, word_size);
+    local_mem_size = local_mem_offset + block_size;
+  }
+  memcpy(host_kargs_base_ptr + printf_meta_size, &local_mem_size, word_size);
+
+  if (local_mem_size > cmd->device->local_mem_size) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel needs %" PRIu64
+                 " bytes of local memory, the device has %" PRIu64 "\n",
+                 local_mem_size, (uint64_t)cmd->device->local_mem_size);
+    errcode = CL_OUT_OF_RESOURCES;
+    goto FAIL;
   }
 
   // check occupancy
@@ -603,14 +635,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     errcode = formosa_hal_error(CL_INVALID_WORK_GROUP_SIZE);
     goto FAIL;
   }
-
-  // allocate arguments host buffer
-  host_kargs_base_ptr = (uint8_t *)malloc(kargs_buffer_size);
-  if (host_kargs_base_ptr == NULL) {
-    errcode = CL_OUT_OF_HOST_MEMORY;
-    goto FAIL;
-  }
-  memset(host_kargs_base_ptr, 0, kargs_buffer_size);
 
   // allocate kernel arguments buffer
   formosa_buffer_data_t fsa_kargs_buffer;
@@ -684,26 +708,12 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     }
   }
 
-  size_t host_args_offset = printf_meta_size;
-  uint64_t local_mem_offset = 0;
-
-  if (local_mem_size > 0) {
-    memcpy(host_kargs_base_ptr + host_args_offset, &local_mem_size,
-           word_size);  // total local memory size
-  } else {
-    // if no local memory, write 0
-    memset(host_kargs_base_ptr + host_args_offset, 0,
-           word_size);  // local size
-  }
-
   size_t image_index = 0;
   for (int i = 0; i < meta->num_args; ++i) {
     struct pocl_argument *al = &(cmd->command.run.arguments[i]);
-    host_args_offset = printf_meta_size + layout->args[i].offset;
+    size_t host_args_offset = printf_meta_size + layout->args[i].offset;
     if (ARG_IS_LOCAL(meta->arg_info[i])) {
-      memcpy(host_kargs_base_ptr + host_args_offset, &local_mem_offset,
-             word_size);  // local memory offset
-      local_mem_offset += al->size;
+      continue;  // local memory offsets are written above
     } else if (meta->arg_info[i].type == POCL_ARG_TYPE_POINTER) {
       if (al->value == NULL) {
         memset(host_kargs_base_ptr + host_args_offset, 0,
@@ -777,14 +787,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     }
   }
 
-  for (int i = 0; i < meta->num_locals; ++i) {
-    host_args_offset =
-        printf_meta_size + layout->args[meta->num_args + i].offset;
-    memcpy(host_kargs_base_ptr + host_args_offset, &local_mem_offset,
-           word_size);  // arg offset
-    local_mem_offset += meta->local_sizes[i];
-  }
-
   // upload kernel arguments buffer
   err = fsa_copy_to_dev(fsa_kargs_buffer.buf_address, host_kargs_base_ptr,
                         kargs_buffer_size);
@@ -831,12 +833,14 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     entry_pc = start_off + (uintptr_t)device_kernel_addr;
     POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
 
-    trampoline_name = malloc(strlen(kernel->name) + 13);
+    trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
     if (trampoline_name == NULL) {
       errcode = CL_OUT_OF_HOST_MEMORY;
       goto FAIL;
     }
-    sprintf(trampoline_name, "%s_trampolined", kernel->name);
+    /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
+     * and runs <kernel>_trampolined. */
+    sprintf(trampoline_name, "%s_wrapper", kernel->name);
     uint64_t tramp_off =
         pocl_fsa_get_symbol_pc(sz_program_fsabin, trampoline_name);
     if (tramp_off == UINT64_MAX) {
@@ -880,6 +884,8 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   submit_args.info.kernarg_address = fsa_kargs_buffer.buf_address;
   submit_args.info.kernel_trampoline = trampoline_pc;
   submit_args.info.kernel_status = (FsaDeviceAddress)device_kernel_status_addr;
+  /* Names the command in the simulator's device trace. */
+  submit_args.info.label = kernel->name;
   const FsaCommandSubmitStatus submit_status =
       pocl_fsa_submit_with_backpressure(formosa_submit_kernel,
                                         (void *)&submit_args, &token);
@@ -996,14 +1002,38 @@ static void formosa_free_program_data(formosa_program_data_t *pdata) {
   free(pdata);
 }
 
+/* CL_KERNEL_LOCAL_MEM_SIZE adds only the explicit __local argument sizes to
+ * this value, so include the most padding formosa_run_kernel can add. */
+static void formosa_setup_local_mem_size(pocl_kernel_metadata_t *meta,
+                                         cl_uint device_i,
+                                         size_t scratch_size) {
+  if (meta->devices == NULL) return;
+  uint64_t size = scratch_size;
+  for (cl_uint i = 0; i < meta->num_locals; ++i) {
+    size =
+        pocl_align_value(size, MAX_EXTENDED_ALIGNMENT) + meta->local_sizes[i];
+  }
+  // Explicit sizes are unknown here, so assume the most padding after each.
+  uint64_t padded_args = 0;
+  for (cl_uint i = 0; i < meta->num_args; ++i) {
+    if (ARG_IS_LOCAL(meta->arg_info[i])) ++padded_args;
+  }
+  if (padded_args != 0 && meta->num_locals == 0 && scratch_size == 0)
+    --padded_args;
+  meta->devices[device_i].local_mem_size =
+      size + padded_args * (MAX_EXTENDED_ALIGNMENT - 1);
+}
+
 int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
+  if (program->binary_type == CL_PROGRAM_BINARY_TYPE_LIBRARY) return CL_SUCCESS;
+
   cl_device_id dev = program->devices[device_i];
   pocl_formosa_data_t *ddata = (pocl_formosa_data_t *)dev->data;
   formosa_program_data_t *pdata = NULL;
 
   POCL_LOCK(ddata->compile_lock);
 
-  int err = pocl_llvm_run_passes_on_program(program, device_i);
+  int err = pocl_fsa_run_passes_on_program(program, device_i);
   if (err != CL_SUCCESS) {
     POCL_MSG_ERR("LLVM passes failed for program\n");
     goto POST_BUILD_PROGRAM_FINALLY;
@@ -1026,6 +1056,19 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
   err = pocl_fsa_compile_program(pdata, fsa_program_bin,
                                  program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
+  if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
+
+  // setup_kernel_metadata ran before this hook.
+  const char *name = pdata->kernel_names;
+  for (int i = 0; i < pdata->num_kernels; ++i) {
+    size_t scratch_size =
+        formosa_subgroup_scratch_size(dev, &pdata->kernel_layouts[i]);
+    for (size_t j = 0; j < program->num_kernels; ++j)
+      if (strcmp(program->kernel_meta[j].name, name) == 0)
+        formosa_setup_local_mem_size(&program->kernel_meta[j], device_i,
+                                     scratch_size);
+    name += strlen(name) + 1;
+  }
 
 POST_BUILD_PROGRAM_FINALLY:
   if (err != CL_SUCCESS) {
@@ -1044,7 +1087,6 @@ int pocl_formosa_free_program(cl_device_id device, cl_program program,
   pocl_formosa_data_t *dd = (pocl_formosa_data_t *)device->data;
   formosa_program_data_t *pdata =
       (formosa_program_data_t *)program->data[program_device_i];
-  if (pdata == NULL) return CL_SUCCESS;
 
   pocl_driver_free_program(device, program, program_device_i);
 
@@ -1061,7 +1103,7 @@ int pocl_formosa_free_program(cl_device_id device, cl_program program,
 cl_int pocl_formosa_create_kernel(cl_device_id device, cl_program program,
                                   cl_kernel kernel, unsigned program_device_i) {
   pocl_kernel_metadata_t *meta = kernel->meta;
-  assert(meta->data != NULL);
+  assert(meta->devices != NULL);
   assert(kernel->data != NULL);
   assert(kernel->data[program_device_i] == NULL);
 
@@ -1074,7 +1116,7 @@ cl_int pocl_formosa_create_kernel(cl_device_id device, cl_program program,
 
   // device-specific kernel metadata
   formosa_kernel_data_t *kdata =
-      (formosa_kernel_data_t *)meta->data[program_device_i];
+      (formosa_kernel_data_t *)meta->devices[program_device_i].driver_data;
   if (kdata != NULL) {
     ++kdata->ref_count;
     return CL_SUCCESS;
@@ -1104,7 +1146,7 @@ cl_int pocl_formosa_create_kernel(cl_device_id device, cl_program program,
   kdata->kernel_id = i;
   ++kdata->ref_count;
 
-  meta->data[program_device_i] = kdata;
+  meta->devices[program_device_i].driver_data = kdata;
 
   return CL_SUCCESS;
 }
@@ -1112,18 +1154,18 @@ cl_int pocl_formosa_create_kernel(cl_device_id device, cl_program program,
 cl_int pocl_formosa_free_kernel(cl_device_id device, cl_program program,
                                 cl_kernel kernel, unsigned program_device_i) {
   pocl_kernel_metadata_t *meta = kernel->meta;
-  assert(meta->data != NULL);
+  assert(meta->devices != NULL);
 
   if (kernel->data != NULL) POCL_MEM_FREE(kernel->data[program_device_i]);
 
   formosa_kernel_data_t *kdata =
-      (formosa_kernel_data_t *)meta->data[program_device_i];
+      (formosa_kernel_data_t *)meta->devices[program_device_i].driver_data;
   if (kdata == NULL) return CL_SUCCESS;
 
   --kdata->ref_count;
   if (kdata->ref_count == 0) {
     POCL_MEM_FREE(kdata);
-    meta->data[program_device_i] = NULL;
+    meta->devices[program_device_i].driver_data = NULL;
   }
 
   return CL_SUCCESS;
@@ -1191,8 +1233,12 @@ cl_int pocl_formosa_alloc_mem_obj(cl_device_id device, cl_mem mem_obj,
                                   void *host_ptr) {
   pocl_mem_identifier *p = &mem_obj->device_ptrs[device->global_mem_id];
 
+  const size_t alignment = MAX_EXTENDED_ALIGNMENT;
+  if (mem_obj->size > SIZE_MAX - (alignment - 1))
+    return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+
   void *addr;
-  int err = fsa_malloc(&addr, mem_obj->size);
+  int err = fsa_malloc(&addr, mem_obj->size + alignment - 1);
   if (err) {
     return CL_MEM_OBJECT_ALLOCATION_FAILURE;
   }
@@ -1207,22 +1253,18 @@ cl_int pocl_formosa_alloc_mem_obj(cl_device_id device, cl_mem mem_obj,
     return CL_OUT_OF_HOST_MEMORY;
   }
   memset(temp, 0, sizeof(formosa_buffer_data_t));
-  if (host_ptr) {  // READ_WRITE, WRITE_ONLY
-    temp->buf_address = (uint64_t)addr;
-    temp->buf_size = mem_obj->size;
-    temp->msg_id = 0;
+  temp->allocation_address = (uint64_t)addr;
+  temp->buf_address = pocl_align_value((uintptr_t)addr, alignment);
+  temp->buf_size = mem_obj->size;
+  if (host_ptr) {
     err = formosa_memory_copy(kFsaMemoryDomainHost, (uintptr_t)host_ptr,
-                              kFsaMemoryDomainDevice, (uint64_t)addr,
+                              kFsaMemoryDomainDevice, temp->buf_address,
                               mem_obj->size);
     if (err != 0) {
-      fsa_free((void *)temp->buf_address);
+      fsa_free(addr);
       POCL_MEM_FREE(temp);
       return err;
     }
-  } else {  // READ_ONLY
-    temp->buf_address = (uint64_t)addr;
-    temp->buf_size = mem_obj->size;
-    temp->msg_id = 0;
   }
 
   p->mem_ptr = temp;
@@ -1240,9 +1282,9 @@ void pocl_formosa_free(cl_device_id device, cl_mem mem_obj) {
   if (flags & CL_MEM_ALLOC_HOST_PTR) {
     pocl_release_mem_host_ptr(mem_obj);
   }
-  if (fsa_free((void *)fb->buf_address) != 0) {
+  if (fsa_free((void *)fb->allocation_address) != 0) {
     POCL_MSG_ERR("pocl_formosa_free: device free failed for buffer %p\n",
-                 (void *)fb->buf_address);
+                 (void *)fb->allocation_address);
   }
   POCL_MEM_FREE(fb);
   p->mem_ptr = NULL;
@@ -1687,6 +1729,14 @@ static void formosa_command_scheduler(pocl_formosa_data_t *dd) {
 void pocl_formosa_submit(_cl_command_node *node, cl_command_queue cq) {
   pocl_formosa_data_t *dd = node->device->data;
 
+  cl_event event = node->sync.event.event;
+  if (event->failed_dependency) {
+    node->state = POCL_COMMAND_FAILED;
+    POCL_UNLOCK_OBJ(event);
+    pocl_update_event_failed(CL_FAILED, NULL, 0, event, NULL);
+    return;
+  }
+
   node->state = POCL_COMMAND_READY;
   POCL_LOCK(dd->cq_lock);
   pocl_command_push(node, &dd->ready_list, &dd->command_list);
@@ -1743,11 +1793,17 @@ void pocl_formosa_notify(cl_device_id device, cl_event event,
   if (dd == NULL) return;
 
   _cl_command_node *volatile node = event->command;
-  if (node->state == POCL_COMMAND_FAILED) return;
 
-  if (finished->status < CL_COMPLETE) {
+  if (node->state != POCL_COMMAND_READY) {
+    POCL_MSG_PRINT_EVENTS(
+        "formosa: command related to the notified event %lu not ready\n",
+        event->id);
+    return;
+  }
+
+  if (finished->status < CL_COMPLETE || event->failed_dependency) {
     POCL_LOCK(dd->cq_lock);
-    if (node->state == POCL_COMMAND_READY) CDL_DELETE(dd->command_list, node);
+    CDL_DELETE(dd->command_list, node);
     node->state = POCL_COMMAND_FAILED;
     POCL_UNLOCK(dd->cq_lock);
     /* Unlock the finished event in order to prevent a lock order violation
@@ -1760,13 +1816,6 @@ void pocl_formosa_notify(cl_device_id device, cl_event event,
      * the finished/notifier and event/wait events.
      */
     pocl_lock_events_inorder(finished, event);
-    return;
-  }
-
-  if (node->state != POCL_COMMAND_READY) {
-    POCL_MSG_PRINT_EVENTS(
-        "formosa: command related to the notified event %lu not ready\n",
-        event->id);
     return;
   }
 

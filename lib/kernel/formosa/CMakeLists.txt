@@ -25,18 +25,20 @@
 
 include("bitcode_rules")
 
-set(KERNEL_SOURCES ${SOURCES_GENERIC})
+set(KERNEL_SOURCES ${SOURCES_GENERIC} ${FORMOSA_MATH_SOURCES})
 
 foreach(FILE printf.c printf_base.c get_local_id.c get_local_size.c get_group_id.c
     get_global_size.c get_num_groups.c get_work_dim.c get_global_id.c
-    get_global_offset.c barrier.ll erf.cl erfc.cl fdim.cl nextafter.cl
-    kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl log1p.cl)
+    get_global_offset.c get_linear_id.cl barrier.ll erf.cl erfc.cl fdim.cl
+    nextafter.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
+    log1p.cl)
   list(REMOVE_ITEM KERNEL_SOURCES "${FILE}")
 endforeach()
 
 foreach(FILE get_local_id.cl get_local_size.cl get_group_id.cl get_global_size.cl
   barrier.cl get_num_groups.cl get_work_dim.cl get_global_id.cl get_global_offset.cl
-  erf.cl erfc.cl subgroup_function.cl kernel_clock.cl lgamma.cl cbrt.cl libclc.cl)
+  get_linear_id.cl erfF.cl erfD.cl erfcF.cl erfcD.cl subgroup_function.cl kernel_clock.cl lgamma.cl
+  cbrt.cl libclc.cl)
   list(APPEND KERNEL_SOURCES "formosa/${FILE}")
 endforeach()
 
@@ -51,7 +53,6 @@ list(APPEND KERNEL_SOURCES
   get_image_channel_order.cl get_image_depth.cl get_image_dim.cl
   get_image_height.cl get_image_width.cl read_image.cl write_image.cl)
 
-list(APPEND KERNEL_SOURCES "formosa/printf_globals.c")
 list(APPEND KERNEL_SOURCES "formosa/printf_alloc.c")
 # Reuse PoCL's old-style and C11 atomics, including generic-AS overloads.
 # Zacas provides compare-exchange without per-lane LR/SC reservations.
