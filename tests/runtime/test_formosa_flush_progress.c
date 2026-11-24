@@ -248,18 +248,72 @@ static int setup(fixture_t *f, cl_device_id device) {
   return err != CL_SUCCESS;
 }
 
-static atomic_int context_released;
+static atomic_int released;
 
 static void *release_context(void *context) {
   clReleaseContext((cl_context)context);
-  atomic_store(&context_released, 1);
+  atomic_store(&released, 1);
   return NULL;
 }
 
-/* Releasing a context flushes its hidden queue while PoCL holds its global
- * context lock.  That flush must not complete another context's commands: the
- * kernel below owns the last kernel and program references, so completing it
- * releases its context, which takes the same lock. */
+static void *release_queue(void *queue) {
+  clReleaseCommandQueue((cl_command_queue)queue);
+  atomic_store(&released, 1);
+  return NULL;
+}
+
+/* Runs a release on its own thread, so a release that deadlocks fails the test
+ * instead of hanging it. */
+static int release_on_thread(void *(*release)(void *), void *object,
+                             const char *name) {
+  pthread_t thread;
+  atomic_store(&released, 0);
+  if (pthread_create(&thread, NULL, release, object) != 0) {
+    printf("[FAIL] %s: thread\n", name);
+    return 1;
+  }
+  const double deadline = now_seconds() + TIMEOUT_SECONDS;
+  while (!atomic_load(&released) && now_seconds() < deadline) usleep(1000);
+  if (!atomic_load(&released)) {
+    printf("[FAIL] %s: release did not return within %d s\n", name,
+           TIMEOUT_SECONDS);
+    /* The stuck thread holds PoCL's locks, so exit handlers could hang. */
+    fflush(stdout);
+    _exit(1);
+  }
+  pthread_join(thread, NULL);
+  return 0;
+}
+
+/* Releasing the last user reference flushes the queue.  The flush completes
+ * the queue's pending copies, which locks the queue, so it must not run under
+ * the queue lock; the commands then complete without a further wait. */
+static int test_release_queue_with_pending_copy(fixture_t *f,
+                                                cl_device_id device) {
+  const char *name = "release queue with pending copy";
+  cl_int err;
+  cl_command_queue queue = clCreateCommandQueue(f->context, device, 0, &err);
+  cl_event event = NULL;
+  for (int i = 0; i < NUM_INTS; ++i) f->input[i] = 6000 + i;
+  if (err != CL_SUCCESS ||
+      clEnqueueWriteBuffer(queue, f->src, CL_FALSE, 0, sizeof(f->input),
+                           f->input, 0, NULL, NULL) != CL_SUCCESS ||
+      clEnqueueCopyBuffer(queue, f->src, f->dst, 0, 0, sizeof(f->input), 0,
+                          NULL, &event) != CL_SUCCESS) {
+    printf("[FAIL] %s: enqueue\n", name);
+    return 1;
+  }
+  if (release_on_thread(release_queue, queue, name) != 0) return 1;
+  int failed = poll_event_until_complete(event, name);
+  if (!failed) failed = check_dst(f, 0, name);
+  if (!failed) clReleaseEvent(event);
+  return failed;
+}
+
+/* Releasing a context releases its hidden queues while PoCL holds its global
+ * context lock.  That must not complete another context's commands: the kernel
+ * below owns the last kernel and program references, so completing it releases
+ * its context, which takes the same lock. */
 static int test_release_other_context(cl_device_id device) {
   fixture_t f;
   memset(&f, 0, sizeof(f));
@@ -276,24 +330,8 @@ static int test_release_other_context(cl_device_id device) {
   }
   clReleaseKernel(f.kernel);
 
-  pthread_t thread;
-  atomic_store(&context_released, 0);
-  if (pthread_create(&thread, NULL, release_context, other) != 0) {
-    printf("[FAIL] release other context: thread\n");
+  if (release_on_thread(release_context, other, "release other context") != 0)
     return 1;
-  }
-  const double deadline = now_seconds() + TIMEOUT_SECONDS;
-  while (!atomic_load(&context_released) && now_seconds() < deadline)
-    usleep(1000);
-  if (!atomic_load(&context_released)) {
-    printf("[FAIL] release other context: clReleaseContext did not return "
-           "within %d s\n",
-           TIMEOUT_SECONDS);
-    /* The stuck thread holds PoCL's locks, so exit handlers could hang. */
-    fflush(stdout);
-    _exit(1);
-  }
-  pthread_join(thread, NULL);
 
   const int failed = check_dst(&f, 1, "release other context");
   clReleaseMemObject(f.dst);
@@ -339,6 +377,7 @@ int main(void) {
   if (test_callback_only(&fixture) != 0) return 1;
   if (test_user_event(&fixture) != 0) return 1;
   if (test_long_chain(&fixture) != 0) return 1;
+  if (test_release_queue_with_pending_copy(&fixture, device) != 0) return 1;
   if (test_release_other_context(device) != 0) return 1;
 
   clReleaseKernel(fixture.kernel);
