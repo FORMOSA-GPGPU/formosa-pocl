@@ -70,14 +70,11 @@ if(ENABLE_LOADABLE_DRIVERS)
   target_link_libraries(pocl-devices-formosa PRIVATE ${PTHREAD_LIBRARY})
 endif()
 
-set(FORMOSA_PLATFORM "lv" CACHE STRING "Platform for FORMOSA HAL, default to lv")
-message(STATUS "FORMOSA_PLATFORM: ${FORMOSA_PLATFORM}")
-
+# The HAL carries every REAL backend; FORMOSA_REAL picks one at run time.
 find_package(Formosa REQUIRED GLOBAL)
-set(FORMOSA_HAL_TARGET Formosa::formosa-hal.${FORMOSA_PLATFORM})
 
-target_link_libraries(pocl-devices-formosa PUBLIC ${FORMOSA_HAL_TARGET})
-set(FORMOSA_LIBS ${FORMOSA_HAL_TARGET} PARENT_SCOPE)
+target_link_libraries(pocl-devices-formosa PUBLIC Formosa::formosa-hal)
+set(FORMOSA_LIBS Formosa::formosa-hal PARENT_SCOPE)
 
 target_include_directories(pocl-devices-formosa PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../llvmopencl)
 target_compile_options(pocl-devices-formosa PRIVATE -I${LLVM_INCLUDE_DIRS})
