@@ -15,7 +15,6 @@
 #include "formosa-memory.h"
 #include "formosa-util.h"
 #include "pocl-formosa-internal.h"
-#include "pocl_file_util.h"
 #include "pocl_llvm.h"
 #include "pocl_util.h"
 #include "spirv_queries.h"
@@ -514,6 +513,22 @@ static size_t formosa_subgroup_scratch_size(
              : 0;
 }
 
+/* Read the ELF at path into pdata->elf, allocated to the file's size.
+ * pdata->elf stays NULL on failure. */
+static void formosa_read_elf(formosa_program_data_t *pdata, const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) return;
+  long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+  char *elf = size > 0 && fseek(f, 0, SEEK_SET) == 0 ? malloc(size) : NULL;
+  if (elf != NULL && fread(elf, 1, size, f) == (size_t)size) {
+    pdata->elf = elf;
+    pdata->elf_size = size;
+  } else {
+    free(elf);
+  }
+  fclose(f);
+}
+
 /* Execute an NDRange on Formosa. Returns an OpenCL error code; does not
  * update the command event (the Formosa scheduler does that). */
 static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
@@ -797,8 +812,19 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   host_kargs_base_ptr = NULL;
 
   // upload the program image once; launches share it, so globals persist
+  char sz_program_fsabin[POCL_MAX_PATHNAME_LENGTH];
+  err = pocl_fsa_get_elf_name(program, device_i, sz_program_fsabin);
+  if (err != 0) {
+    POCL_MSG_ERR("pocl_formosa_run: failed to resolve kernel ELF path\n");
+    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
+    goto FAIL;
+  }
+  POCL_MSG_PRINT_INFO("elf path: %s\n", sz_program_fsabin);
   POCL_LOCK(dd->compile_lock);
-  // A failed upload leaves image_addr 0, so the next launch retries.
+  // Keep the bytes the image came from: entry PCs are resolved from them on
+  // every launch, and another build can rewrite the file. A failed read or
+  // upload leaves image_addr 0, so the next launch retries.
+  if (pdata->elf == NULL) formosa_read_elf(pdata, sz_program_fsabin);
   if (pdata->image_addr == 0)
     pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
   uint64_t image_addr = pdata->image_addr;
@@ -993,26 +1019,6 @@ static void formosa_free_program_data(formosa_program_data_t *pdata,
   free(pdata);
 }
 
-/* Read the ELF at path into pdata->elf, allocated to the file's size. */
-static cl_int formosa_read_elf(formosa_program_data_t *pdata,
-                               const char *path) {
-  FILE *f = fopen(path, "rb");
-  if (f == NULL) return CL_BUILD_PROGRAM_FAILURE;
-  cl_int err = CL_BUILD_PROGRAM_FAILURE;
-  long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
-  if (size > 0 && fseek(f, 0, SEEK_SET) == 0) {
-    pdata->elf = malloc(size);
-    if (pdata->elf == NULL) {
-      err = CL_OUT_OF_HOST_MEMORY;
-    } else if (fread(pdata->elf, 1, size, f) == (size_t)size) {
-      pdata->elf_size = size;
-      err = CL_SUCCESS;
-    }
-  }
-  fclose(f);
-  return err;
-}
-
 /* CL_KERNEL_LOCAL_MEM_SIZE adds only the explicit __local argument sizes to
  * this value, so include the most padding formosa_run_kernel can add. */
 static void formosa_setup_local_mem_size(pocl_kernel_metadata_t *meta,
@@ -1068,26 +1074,9 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  // Link to a file of this build's own and read it before publishing it as
-  // program.fsa.bin: other builds replace that file, and the linker removes
-  // the old one before renaming its output into place.
-  char elf_tmp[POCL_MAX_PATHNAME_LENGTH];
-  // Without a file of its own, link to program.fsa.bin as before.
-  if (pocl_mk_tempname(elf_tmp, fsa_program_bin, NULL, NULL) != 0)
-    strcpy(elf_tmp, fsa_program_bin);
-  POCL_MSG_PRINT_INFO("elf path: %s\n", fsa_program_bin);
-  err = pocl_fsa_compile_program(pdata, elf_tmp, program->compiler_options,
+  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
+                                 program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
-  if (err == CL_SUCCESS) {
-    // As before, an ELF that cannot be read fails the launch, not the build.
-    cl_int read_err = formosa_read_elf(pdata, elf_tmp);
-    if (read_err == CL_OUT_OF_HOST_MEMORY)
-      err = read_err;
-    else if (read_err != CL_SUCCESS)
-      POCL_MSG_ERR("Read ELF %s failed\n", elf_tmp);
-  }
-  if (err != CL_SUCCESS || pocl_rename(elf_tmp, fsa_program_bin) != 0)
-    pocl_remove(elf_tmp);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
 
   // setup_kernel_metadata ran before this hook.
