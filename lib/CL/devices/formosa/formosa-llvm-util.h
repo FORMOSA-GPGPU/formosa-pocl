@@ -22,14 +22,16 @@ int pocl_fsa_build_kernel(void *LLVMModule, char *BitcodePath,
                           formosa_program_data_t *ProgramData);
 
 /**
- * Get the address of a symbol in the ELF file.
- * @param ELFPath The path to the ELF file.
+ * Get the address of a symbol in an in-memory ELF image.
+ * @param ELFData The ELF image.
+ * @param ELFSize The size of the ELF image in bytes.
  * @param SymbolName The name of the symbol to find.
  * @return The symbol's address on success. Note that 0 can be a valid
  *         address (e.g. _start is at .org 0x0). On failure returns
  *         UINT64_MAX.
  */
-uint64_t pocl_fsa_get_symbol_pc(const char *ELFPath, const char *SymbolName);
+uint64_t pocl_fsa_get_symbol_pc(const char *ELFData, size_t ELFSize,
+                                const char *SymbolName);
 
 #ifdef __cplusplus
 }

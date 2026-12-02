@@ -112,20 +112,20 @@ int pocl_fsa_get_elf_name(cl_program program, cl_uint device_i,
   return 0;
 }
 
-int pocl_fsa_upload_kernel(const char *elf_file, uint64_t *kernel_dev_addr) {
-  if (elf_file == nullptr || kernel_dev_addr == nullptr) return -1;
+int pocl_fsa_upload_kernel(const char *elf_data, size_t elf_size,
+                           uint64_t *kernel_dev_addr) {
+  if (elf_data == nullptr || kernel_dev_addr == nullptr) return -1;
   uint64_t kernel_size = 0;
-  FILE *elf = fopen(elf_file, "rb");
+  FILE *elf = fmemopen(const_cast<char *>(elf_data), elf_size, "rb");
   if (elf == nullptr) {
-    POCL_MSG_ERR("pocl_fsa_upload_kernel: failed to open ELF %s\n", elf_file);
+    POCL_MSG_ERR("pocl_fsa_upload_kernel: failed to open ELF data\n");
     return -1;
   }
   Elf64_Ehdr ehdr;
   [[maybe_unused]] size_t read_size;
   read_size = fread(&ehdr, sizeof(ehdr), 1, elf);
   if (read_size != 1) {
-    POCL_MSG_ERR("pocl_fsa_upload_kernel: failed to read ELF header from %s\n",
-                 elf_file);
+    POCL_MSG_ERR("pocl_fsa_upload_kernel: failed to read ELF header\n");
     fclose(elf);
     return -1;
   }

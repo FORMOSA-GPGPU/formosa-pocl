@@ -801,7 +801,7 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   POCL_LOCK(dd->compile_lock);
   // A failed upload leaves image_addr 0, so the next launch retries.
   if (pdata->image_addr == 0)
-    pocl_fsa_upload_kernel(pdata->elf_path, &pdata->image_addr);
+    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
   uint64_t image_addr = pdata->image_addr;
   POCL_UNLOCK(dd->compile_lock);
   if (image_addr == 0) {
@@ -812,7 +812,8 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
 
   /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
    * lookup failure. */
-  uint64_t start_off = pocl_fsa_get_symbol_pc(pdata->elf_path, "_start");
+  uint64_t start_off =
+      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, "_start");
   if (start_off == UINT64_MAX) {
     POCL_MSG_ERR("pocl_formosa_run: _start symbol not found in kernel ELF\n");
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
@@ -829,7 +830,8 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
    * and runs <kernel>_trampolined. */
   sprintf(trampoline_name, "%s_wrapper", kernel->name);
-  uint64_t tramp_off = pocl_fsa_get_symbol_pc(pdata->elf_path, trampoline_name);
+  uint64_t tramp_off =
+      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, trampoline_name);
   if (tramp_off == UINT64_MAX) {
     POCL_MSG_ERR("pocl_formosa_run: trampoline symbol %s not found\n",
                  trampoline_name);
@@ -981,7 +983,7 @@ static void formosa_free_program_data(formosa_program_data_t *pdata) {
   if (pdata->image_addr != 0 &&
       fsa_free((void *)(uintptr_t)pdata->image_addr) != 0)
     POCL_MSG_ERR("formosa_free_program_data: image free failed\n");
-  if (pdata->elf_path[0] != '\0') pocl_remove(pdata->elf_path);
+  free(pdata->elf);
   if (pdata->kernel_layouts != NULL) {
     for (int i = 0; i < pdata->num_kernels; ++i)
       free(pdata->kernel_layouts[i].args);
@@ -1047,26 +1049,21 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
   char fsa_program_bin[POCL_MAX_PATHNAME_LENGTH];
   err = pocl_fsa_get_elf_name(program, device_i, fsa_program_bin);
-  // Each build links to an ELF file of its own: launches read the ELF again,
-  // and other builds would rewrite a shared program.fsa.bin.
-  if (err == 0)
-    err = pocl_mk_tempname(pdata->elf_path, "/tmp/pocl_formosa_program",
-                           ".fsa.bin", NULL);
   if (err != 0) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  POCL_MSG_PRINT_INFO("elf path: %s\n", pdata->elf_path);
-  err = pocl_fsa_compile_program(pdata, pdata->elf_path,
+  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
                                  program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
-  // Keep a copy at program.fsa.bin to inspect; launches never read it.
-  char *elf = NULL;
-  uint64_t elf_size = 0;
-  if (pocl_read_file(pdata->elf_path, &elf, &elf_size) == 0)
-    pocl_write_file(fsa_program_bin, elf, elf_size, 0);
-  free(elf);
+  // Keep this build's ELF: another build can rewrite the file before a launch.
+  POCL_MSG_PRINT_INFO("elf path: %s\n", fsa_program_bin);
+  if (pocl_read_file(fsa_program_bin, &pdata->elf, &pdata->elf_size) != 0) {
+    POCL_MSG_ERR("Read ELF %s failed\n", fsa_program_bin);
+    err = CL_BUILD_PROGRAM_FAILURE;
+    goto POST_BUILD_PROGRAM_FINALLY;
+  }
 
   // setup_kernel_metadata ran before this hook.
   const char *name = pdata->kernel_names;
