@@ -34,8 +34,9 @@ typedef struct {
   int num_kernels;
   char *kernel_names;
   formosa_kernel_layout_t *kernel_layouts;
-  /* The ELF read at the first launch. Launches upload it and resolve entry
-   * PCs from these bytes, because another build can rewrite the cached file. */
+  /* This build's ELF, read right after linking (or at the first launch if
+   * that read failed). Launches upload it and resolve entry PCs from these
+   * bytes, because another build can rewrite the cached file. */
   char *elf;
   uint64_t elf_size;
   /* Device address of the program image, uploaded on first launch. */

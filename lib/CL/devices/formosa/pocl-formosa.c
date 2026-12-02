@@ -821,9 +821,8 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   }
   POCL_MSG_PRINT_INFO("elf path: %s\n", sz_program_fsabin);
   POCL_LOCK(dd->compile_lock);
-  // Keep the bytes the image came from: entry PCs are resolved from them on
-  // every launch, and another build can rewrite the file. A failed read or
-  // upload leaves image_addr 0, so the next launch retries.
+  // Post-build normally read the ELF already; read the file if it could not.
+  // A failed read or upload leaves image_addr 0, so the next launch retries.
   if (pdata->elf == NULL) formosa_read_elf(pdata, sz_program_fsabin);
   if (pdata->image_addr == 0)
     pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
@@ -1078,6 +1077,9 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
                                  program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
+  // Keep this build's ELF before another build with the same hash rewrites
+  // the file. If the read fails, the first launch reads the file instead.
+  formosa_read_elf(pdata, fsa_program_bin);
 
   // setup_kernel_metadata ran before this hook.
   const char *name = pdata->kernel_names;
