@@ -30,7 +30,7 @@ typedef struct {
   formosa_kernel_arg_layout_t *args;
 } formosa_kernel_layout_t;
 
-typedef struct {
+typedef struct formosa_program_data {
   int num_kernels;
   char *kernel_names;
   formosa_kernel_layout_t *kernel_layouts;
@@ -42,6 +42,8 @@ typedef struct {
   uint64_t image_addr;
   /* Bytes consumed by firmware before entering the trampoline. */
   size_t arg_buffer_offset;
+  /* Next entry in the device's list of program data it allocated. */
+  struct formosa_program_data *next;
 } formosa_program_data_t;
 
 typedef struct {
@@ -75,6 +77,11 @@ typedef struct {
 
   /* Lock for compile operations */
   pocl_lock_t compile_lock;
+
+  /* Program data this device allocated and has not freed, guarded by
+   * compile_lock. A rebuild can renumber the devices, so an old
+   * program->data slot is freed only if it is listed here. */
+  formosa_program_data_t *programs;
 
   /* Asynchronous H2D/D2H/D2D commands awaiting completion, oldest first.
    * Only a host thread that waits on the device polls them. */

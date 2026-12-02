@@ -993,6 +993,41 @@ static void formosa_free_program_data(formosa_program_data_t *pdata) {
   free(pdata);
 }
 
+/* Remove pdata from the device's program list. Returns whether it was there,
+ * that is, whether this device allocated it. Compares addresses only, so
+ * another driver's data is never read. Call with compile_lock held. */
+static cl_bool formosa_unlink_program_data(pocl_formosa_data_t *dd,
+                                           formosa_program_data_t *pdata) {
+  for (formosa_program_data_t **link = &dd->programs; *link != NULL;
+       link = &(*link)->next) {
+    if (*link == pdata) {
+      *link = pdata->next;
+      return CL_TRUE;
+    }
+  }
+  return CL_FALSE;
+}
+
+/* Read the ELF at path into pdata->elf, allocated to the file's size. */
+static cl_int formosa_read_elf(formosa_program_data_t *pdata,
+                               const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) return CL_BUILD_PROGRAM_FAILURE;
+  cl_int err = CL_BUILD_PROGRAM_FAILURE;
+  long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+  if (size > 0 && fseek(f, 0, SEEK_SET) == 0) {
+    pdata->elf = malloc(size);
+    if (pdata->elf == NULL) {
+      err = CL_OUT_OF_HOST_MEMORY;
+    } else if (fread(pdata->elf, 1, size, f) == (size_t)size) {
+      pdata->elf_size = size;
+      err = CL_SUCCESS;
+    }
+  }
+  fclose(f);
+  return err;
+}
+
 /* CL_KERNEL_LOCAL_MEM_SIZE adds only the explicit __local argument sizes to
  * this value, so include the most padding formosa_run_kernel can add. */
 static void formosa_setup_local_mem_size(pocl_kernel_metadata_t *meta,
@@ -1025,12 +1060,9 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
   POCL_LOCK(ddata->compile_lock);
 
   // An IL or binary rebuild skips free_program and may renumber the devices,
-  // so free the old slot only if no other driver can have written it.
-  cl_bool formosa_only = CL_TRUE;
-  for (cl_uint i = 0; i < program->associated_num_devices; ++i)
-    if (program->associated_devices[i]->ops != dev->ops)
-      formosa_only = CL_FALSE;
-  if (formosa_only) formosa_free_program_data(program->data[device_i]);
+  // so free the old slot only if this device allocated it.
+  formosa_program_data_t *old = program->data[device_i];
+  if (formosa_unlink_program_data(ddata, old)) formosa_free_program_data(old);
   program->data[device_i] = NULL;
 
   int err = pocl_fsa_run_passes_on_program(program, device_i);
@@ -1053,17 +1085,22 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
-                                 program->compiler_options,
-                                 program->llvm_irs[device_i], program->context);
-  if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
-  // Keep this build's ELF: another build can rewrite the file before a launch.
-  POCL_MSG_PRINT_INFO("elf path: %s\n", fsa_program_bin);
-  if (pocl_read_file(fsa_program_bin, &pdata->elf, &pdata->elf_size) != 0) {
-    POCL_MSG_ERR("Read ELF %s failed\n", fsa_program_bin);
+  // Link to a file of this build's own and read it before publishing it as
+  // program.fsa.bin: other builds replace that file, and the linker removes
+  // the old one before renaming its output into place.
+  char elf_tmp[POCL_MAX_PATHNAME_LENGTH];
+  if (pocl_mk_tempname(elf_tmp, fsa_program_bin, NULL, NULL) != 0) {
+    POCL_MSG_ERR("Create ELF file %s_XXXXXX failed\n", fsa_program_bin);
     err = CL_BUILD_PROGRAM_FAILURE;
     goto POST_BUILD_PROGRAM_FINALLY;
   }
+  POCL_MSG_PRINT_INFO("elf path: %s\n", fsa_program_bin);
+  err = pocl_fsa_compile_program(pdata, elf_tmp, program->compiler_options,
+                                 program->llvm_irs[device_i], program->context);
+  if (err == CL_SUCCESS) err = formosa_read_elf(pdata, elf_tmp);
+  if (err != CL_SUCCESS || pocl_rename(elf_tmp, fsa_program_bin) != 0)
+    pocl_remove(elf_tmp);
+  if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
 
   // setup_kernel_metadata ran before this hook.
   const char *name = pdata->kernel_names;
@@ -1082,6 +1119,10 @@ POST_BUILD_PROGRAM_FINALLY:
     formosa_free_program_data(pdata);
     pdata = NULL;
   }
+  if (pdata != NULL) {
+    pdata->next = ddata->programs;
+    ddata->programs = pdata;
+  }
   program->data[device_i] = pdata;
 
   POCL_UNLOCK(ddata->compile_lock);
@@ -1097,7 +1138,10 @@ int pocl_formosa_free_program(cl_device_id device, cl_program program,
 
   pocl_driver_free_program(device, program, program_device_i);
 
-  formosa_free_program_data(pdata);
+  POCL_LOCK(dd->compile_lock);
+  cl_bool owned = formosa_unlink_program_data(dd, pdata);
+  POCL_UNLOCK(dd->compile_lock);
+  if (owned) formosa_free_program_data(pdata);
   program->data[program_device_i] = NULL;
 
   return CL_SUCCESS;
