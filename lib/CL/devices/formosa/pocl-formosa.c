@@ -15,6 +15,7 @@
 #include "formosa-memory.h"
 #include "formosa-util.h"
 #include "pocl-formosa-internal.h"
+#include "pocl_file_util.h"
 #include "pocl_llvm.h"
 #include "pocl_util.h"
 #include "spirv_queries.h"
@@ -402,7 +403,6 @@ cl_int pocl_formosa_init(unsigned j, cl_device_id device,
   device->data = dd;
   device->available = &formosa_available;
 
-  dd->kernel_buffer = NULL;
   formosa_available = CL_TRUE;
 
   int err = fsa_hal_init(&description);
@@ -463,9 +463,6 @@ cl_int pocl_formosa_uninit(unsigned j, cl_device_id device) {
   POCL_DESTROY_LOCK(dd->copy_lock);
   if (fsa_hal_cleanup() != 0) {
     POCL_MSG_ERR("pocl_formosa_uninit: HAL cleanup failed\n");
-  }
-  if (dd->kernel_buffer != NULL) {
-    POCL_MEM_FREE(dd->kernel_buffer);
   }
   POCL_MEM_FREE(device->data);
   device->data = NULL;
@@ -535,7 +532,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   void *device_image_descriptors = NULL;
   void *device_printf_buffer_addr = NULL;
   void *device_printf_position_addr = NULL;
-  void *device_kernel_addr = NULL;
   char *trampoline_name = NULL;
   char *host_printf_buffer = NULL;
 
@@ -800,60 +796,50 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   free(host_kargs_base_ptr);
   host_kargs_base_ptr = NULL;
 
-  // upload kernel to device
+  // upload the program image once; launches share it, so globals persist
   uintptr_t entry_pc = 0, trampoline_pc = 0;
-  if (dd->kernel_buffer == NULL) {
-    char sz_program_fsabin[POCL_MAX_PATHNAME_LENGTH];
-    err = pocl_fsa_get_elf_name(program, device_i, sz_program_fsabin);
-    if (err != 0) {
-      POCL_MSG_ERR("pocl_formosa_run: failed to resolve kernel ELF path\n");
-      errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-      goto FAIL;
-    }
-    POCL_MSG_PRINT_INFO("elf path: %s\n", sz_program_fsabin);
-    {
-      uint64_t kernel_dev_addr = 0;
-      err = pocl_fsa_upload_kernel(sz_program_fsabin, &kernel_dev_addr);
-      if (err != 0) {
-        POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
-        errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
-        goto FAIL;
-      }
-      device_kernel_addr = (void *)(uintptr_t)kernel_dev_addr;
-    }
-
-    /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
-     * lookup failure. */
-    uint64_t start_off = pocl_fsa_get_symbol_pc(sz_program_fsabin, "_start");
-    if (start_off == UINT64_MAX) {
-      POCL_MSG_ERR("pocl_formosa_run: _start symbol not found in kernel ELF\n");
-      errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-      goto FAIL;
-    }
-    entry_pc = start_off + (uintptr_t)device_kernel_addr;
-    POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
-
-    trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
-    if (trampoline_name == NULL) {
-      errcode = CL_OUT_OF_HOST_MEMORY;
-      goto FAIL;
-    }
-    /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
-     * and runs <kernel>_trampolined. */
-    sprintf(trampoline_name, "%s_wrapper", kernel->name);
-    uint64_t tramp_off =
-        pocl_fsa_get_symbol_pc(sz_program_fsabin, trampoline_name);
-    if (tramp_off == UINT64_MAX) {
-      POCL_MSG_ERR("pocl_formosa_run: trampoline symbol %s not found\n",
-                   trampoline_name);
-      errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-      goto FAIL;
-    }
-    trampoline_pc = tramp_off + (uintptr_t)device_kernel_addr;
-    POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
-    free(trampoline_name);
-    trampoline_name = NULL;
+  POCL_LOCK(dd->compile_lock);
+  // A failed upload leaves image_addr 0, so the next launch retries.
+  if (pdata->image_addr == 0)
+    pocl_fsa_upload_kernel(pdata->elf_path, &pdata->image_addr);
+  uint64_t image_addr = pdata->image_addr;
+  POCL_UNLOCK(dd->compile_lock);
+  if (image_addr == 0) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
+    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
+    goto FAIL;
   }
+
+  /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
+   * lookup failure. */
+  uint64_t start_off = pocl_fsa_get_symbol_pc(pdata->elf_path, "_start");
+  if (start_off == UINT64_MAX) {
+    POCL_MSG_ERR("pocl_formosa_run: _start symbol not found in kernel ELF\n");
+    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
+    goto FAIL;
+  }
+  entry_pc = start_off + image_addr;
+  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
+
+  trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
+  if (trampoline_name == NULL) {
+    errcode = CL_OUT_OF_HOST_MEMORY;
+    goto FAIL;
+  }
+  /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
+   * and runs <kernel>_trampolined. */
+  sprintf(trampoline_name, "%s_wrapper", kernel->name);
+  uint64_t tramp_off = pocl_fsa_get_symbol_pc(pdata->elf_path, trampoline_name);
+  if (tramp_off == UINT64_MAX) {
+    POCL_MSG_ERR("pocl_formosa_run: trampoline symbol %s not found\n",
+                 trampoline_name);
+    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
+    goto FAIL;
+  }
+  trampoline_pc = tramp_off + image_addr;
+  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
+  free(trampoline_name);
+  trampoline_name = NULL;
 
   // launch kernel execution
   FsaCompletionToken token = 0;
@@ -966,7 +952,6 @@ FAIL:
   if (device_kernel_status_addr) fsa_free(device_kernel_status_addr);
   if (device_printf_buffer_addr) fsa_free(device_printf_buffer_addr);
   if (device_printf_position_addr) fsa_free(device_printf_position_addr);
-  if (device_kernel_addr) fsa_free(device_kernel_addr);
   return errcode;
 }
 
@@ -993,6 +978,10 @@ char *pocl_formosa_init_build(void *data) {
 
 static void formosa_free_program_data(formosa_program_data_t *pdata) {
   if (pdata == NULL) return;
+  if (pdata->image_addr != 0 &&
+      fsa_free((void *)(uintptr_t)pdata->image_addr) != 0)
+    POCL_MSG_ERR("formosa_free_program_data: image free failed\n");
+  if (pdata->elf_path[0] != '\0') pocl_remove(pdata->elf_path);
   if (pdata->kernel_layouts != NULL) {
     for (int i = 0; i < pdata->num_kernels; ++i)
       free(pdata->kernel_layouts[i].args);
@@ -1033,6 +1022,15 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
   POCL_LOCK(ddata->compile_lock);
 
+  // An IL or binary rebuild skips free_program and may renumber the devices,
+  // so free the old slot only if no other driver can have written it.
+  cl_bool formosa_only = CL_TRUE;
+  for (cl_uint i = 0; i < program->associated_num_devices; ++i)
+    if (program->associated_devices[i]->ops != dev->ops)
+      formosa_only = CL_FALSE;
+  if (formosa_only) formosa_free_program_data(program->data[device_i]);
+  program->data[device_i] = NULL;
+
   int err = pocl_fsa_run_passes_on_program(program, device_i);
   if (err != CL_SUCCESS) {
     POCL_MSG_ERR("LLVM passes failed for program\n");
@@ -1049,14 +1047,26 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
   char fsa_program_bin[POCL_MAX_PATHNAME_LENGTH];
   err = pocl_fsa_get_elf_name(program, device_i, fsa_program_bin);
+  // Each build links to an ELF file of its own: launches read the ELF again,
+  // and other builds would rewrite a shared program.fsa.bin.
+  if (err == 0)
+    err = pocl_mk_tempname(pdata->elf_path, "/tmp/pocl_formosa_program",
+                           ".fsa.bin", NULL);
   if (err != 0) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
+  POCL_MSG_PRINT_INFO("elf path: %s\n", pdata->elf_path);
+  err = pocl_fsa_compile_program(pdata, pdata->elf_path,
                                  program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
+  // Keep a copy at program.fsa.bin to inspect; launches never read it.
+  char *elf = NULL;
+  uint64_t elf_size = 0;
+  if (pocl_read_file(pdata->elf_path, &elf, &elf_size) == 0)
+    pocl_write_file(fsa_program_bin, elf, elf_size, 0);
+  free(elf);
 
   // setup_kernel_metadata ran before this hook.
   const char *name = pdata->kernel_names;

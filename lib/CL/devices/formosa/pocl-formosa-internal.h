@@ -34,6 +34,11 @@ typedef struct {
   int num_kernels;
   char *kernel_names;
   formosa_kernel_layout_t *kernel_layouts;
+  /* This build's own ELF file, which no other build writes. Launches upload
+   * it and resolve entry PCs from it; freeing the data removes it. */
+  char elf_path[POCL_MAX_PATHNAME_LENGTH];
+  /* Device address of the program image, uploaded on first launch. */
+  uint64_t image_addr;
   /* Bytes consumed by firmware before entering the trampoline. */
   size_t arg_buffer_offset;
 } formosa_program_data_t;
@@ -80,9 +85,6 @@ typedef struct {
   size_t context_ref_count;
 
   size_t subgroup_size;
-
-  /* The kernel data buffer */
-  formosa_buffer_data_t *kernel_buffer;
 
   /* Message ID */
   uint64_t msg_id;
