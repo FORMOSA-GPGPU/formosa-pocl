@@ -796,6 +796,19 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   free(host_kargs_base_ptr);
   host_kargs_base_ptr = NULL;
 
+  // upload the program image once; launches share it, so globals persist
+  POCL_LOCK(dd->compile_lock);
+  // A failed upload leaves image_addr 0, so the next launch retries.
+  if (pdata->image_addr == 0)
+    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
+  uint64_t image_addr = pdata->image_addr;
+  POCL_UNLOCK(dd->compile_lock);
+  if (image_addr == 0) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
+    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
+    goto FAIL;
+  }
+
   /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
    * lookup failure. */
   uint64_t start_off =
@@ -805,6 +818,9 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
     goto FAIL;
   }
+  uintptr_t entry_pc = start_off + image_addr;
+  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
+
   trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
   if (trampoline_name == NULL) {
     errcode = CL_OUT_OF_HOST_MEMORY;
@@ -821,25 +837,10 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
     goto FAIL;
   }
+  uintptr_t trampoline_pc = tramp_off + image_addr;
+  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
   free(trampoline_name);
   trampoline_name = NULL;
-
-  // upload the program image once; launches share it, so globals persist
-  POCL_LOCK(dd->compile_lock);
-  // A failed upload leaves image_addr 0, so the next launch retries.
-  if (pdata->image_addr == 0)
-    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
-  uint64_t image_addr = pdata->image_addr;
-  POCL_UNLOCK(dd->compile_lock);
-  if (image_addr == 0) {
-    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
-    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
-    goto FAIL;
-  }
-  uintptr_t entry_pc = start_off + image_addr;
-  uintptr_t trampoline_pc = tramp_off + image_addr;
-  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
-  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
 
   // launch kernel execution
   FsaCompletionToken token = 0;
@@ -1071,15 +1072,20 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
   // program.fsa.bin: other builds replace that file, and the linker removes
   // the old one before renaming its output into place.
   char elf_tmp[POCL_MAX_PATHNAME_LENGTH];
-  if (pocl_mk_tempname(elf_tmp, fsa_program_bin, NULL, NULL) != 0) {
-    POCL_MSG_ERR("Create ELF file %s_XXXXXX failed\n", fsa_program_bin);
-    err = CL_BUILD_PROGRAM_FAILURE;
-    goto POST_BUILD_PROGRAM_FINALLY;
-  }
+  // Without a file of its own, link to program.fsa.bin as before.
+  if (pocl_mk_tempname(elf_tmp, fsa_program_bin, NULL, NULL) != 0)
+    strcpy(elf_tmp, fsa_program_bin);
   POCL_MSG_PRINT_INFO("elf path: %s\n", fsa_program_bin);
   err = pocl_fsa_compile_program(pdata, elf_tmp, program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
-  if (err == CL_SUCCESS) err = formosa_read_elf(pdata, elf_tmp);
+  if (err == CL_SUCCESS) {
+    // As before, an ELF that cannot be read fails the launch, not the build.
+    cl_int read_err = formosa_read_elf(pdata, elf_tmp);
+    if (read_err == CL_OUT_OF_HOST_MEMORY)
+      err = read_err;
+    else if (read_err != CL_SUCCESS)
+      POCL_MSG_ERR("Read ELF %s failed\n", elf_tmp);
+  }
   if (err != CL_SUCCESS || pocl_rename(elf_tmp, fsa_program_bin) != 0)
     pocl_remove(elf_tmp);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
