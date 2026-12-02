@@ -796,20 +796,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   free(host_kargs_base_ptr);
   host_kargs_base_ptr = NULL;
 
-  // upload the program image once; launches share it, so globals persist
-  uintptr_t entry_pc = 0, trampoline_pc = 0;
-  POCL_LOCK(dd->compile_lock);
-  // A failed upload leaves image_addr 0, so the next launch retries.
-  if (pdata->image_addr == 0)
-    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
-  uint64_t image_addr = pdata->image_addr;
-  POCL_UNLOCK(dd->compile_lock);
-  if (image_addr == 0) {
-    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
-    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
-    goto FAIL;
-  }
-
   /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
    * lookup failure. */
   uint64_t start_off =
@@ -819,9 +805,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
     goto FAIL;
   }
-  entry_pc = start_off + image_addr;
-  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
-
   trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
   if (trampoline_name == NULL) {
     errcode = CL_OUT_OF_HOST_MEMORY;
@@ -838,10 +821,25 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
     errcode = CL_INVALID_PROGRAM_EXECUTABLE;
     goto FAIL;
   }
-  trampoline_pc = tramp_off + image_addr;
-  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
   free(trampoline_name);
   trampoline_name = NULL;
+
+  // upload the program image once; launches share it, so globals persist
+  POCL_LOCK(dd->compile_lock);
+  // A failed upload leaves image_addr 0, so the next launch retries.
+  if (pdata->image_addr == 0)
+    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
+  uint64_t image_addr = pdata->image_addr;
+  POCL_UNLOCK(dd->compile_lock);
+  if (image_addr == 0) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
+    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
+    goto FAIL;
+  }
+  uintptr_t entry_pc = start_off + image_addr;
+  uintptr_t trampoline_pc = tramp_off + image_addr;
+  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
+  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
 
   // launch kernel execution
   FsaCompletionToken token = 0;
@@ -978,9 +976,10 @@ char *pocl_formosa_init_build(void *data) {
   return strdup("");
 }
 
-static void formosa_free_program_data(formosa_program_data_t *pdata) {
+static void formosa_free_program_data(formosa_program_data_t *pdata,
+                                      cl_bool release_image) {
   if (pdata == NULL) return;
-  if (pdata->image_addr != 0 &&
+  if (release_image && pdata->image_addr != 0 &&
       fsa_free((void *)(uintptr_t)pdata->image_addr) != 0)
     POCL_MSG_ERR("formosa_free_program_data: image free failed\n");
   free(pdata->elf);
@@ -991,21 +990,6 @@ static void formosa_free_program_data(formosa_program_data_t *pdata) {
   }
   free(pdata->kernel_names);
   free(pdata);
-}
-
-/* Remove pdata from the device's program list. Returns whether it was there,
- * that is, whether this device allocated it. Compares addresses only, so
- * another driver's data is never read. Call with compile_lock held. */
-static cl_bool formosa_unlink_program_data(pocl_formosa_data_t *dd,
-                                           formosa_program_data_t *pdata) {
-  for (formosa_program_data_t **link = &dd->programs; *link != NULL;
-       link = &(*link)->next) {
-    if (*link == pdata) {
-      *link = pdata->next;
-      return CL_TRUE;
-    }
-  }
-  return CL_FALSE;
 }
 
 /* Read the ELF at path into pdata->elf, allocated to the file's size. */
@@ -1059,10 +1043,8 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
   POCL_LOCK(ddata->compile_lock);
 
-  // An IL or binary rebuild skips free_program and may renumber the devices,
-  // so free the old slot only if this device allocated it.
-  formosa_program_data_t *old = program->data[device_i];
-  if (formosa_unlink_program_data(ddata, old)) formosa_free_program_data(old);
+  // An IL or binary rebuild skips free_program, so free the old build here.
+  formosa_free_program_data(program->data[device_i], CL_TRUE);
   program->data[device_i] = NULL;
 
   int err = pocl_fsa_run_passes_on_program(program, device_i);
@@ -1116,12 +1098,8 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
 
 POST_BUILD_PROGRAM_FINALLY:
   if (err != CL_SUCCESS) {
-    formosa_free_program_data(pdata);
+    formosa_free_program_data(pdata, CL_TRUE);
     pdata = NULL;
-  }
-  if (pdata != NULL) {
-    pdata->next = ddata->programs;
-    ddata->programs = pdata;
   }
   program->data[device_i] = pdata;
 
@@ -1132,16 +1110,13 @@ POST_BUILD_PROGRAM_FINALLY:
 
 int pocl_formosa_free_program(cl_device_id device, cl_program program,
                               unsigned program_device_i) {
-  pocl_formosa_data_t *dd = (pocl_formosa_data_t *)device->data;
   formosa_program_data_t *pdata =
       (formosa_program_data_t *)program->data[program_device_i];
 
   pocl_driver_free_program(device, program, program_device_i);
 
-  POCL_LOCK(dd->compile_lock);
-  cl_bool owned = formosa_unlink_program_data(dd, pdata);
-  POCL_UNLOCK(dd->compile_lock);
-  if (owned) formosa_free_program_data(pdata);
+  // After the atexit uninit has shut down the HAL, free host memory only.
+  formosa_free_program_data(pdata, device->data != NULL);
   program->data[program_device_i] = NULL;
 
   return CL_SUCCESS;
