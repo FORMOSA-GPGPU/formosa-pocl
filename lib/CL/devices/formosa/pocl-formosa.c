@@ -15,7 +15,6 @@
 #include "formosa-memory.h"
 #include "formosa-util.h"
 #include "pocl-formosa-internal.h"
-#include "pocl_file_util.h"
 #include "pocl_llvm.h"
 #include "pocl_util.h"
 #include "spirv_queries.h"
@@ -514,20 +513,96 @@ static size_t formosa_subgroup_scratch_size(
              : 0;
 }
 
-/* Read the ELF at path into pdata->elf, allocated to the file's size.
- * pdata->elf stays NULL on failure. */
-static void formosa_read_elf(formosa_program_data_t *pdata, const char *path) {
+/* Read the file at path into a buffer allocated to its size. Returns NULL on
+ * failure. */
+static char *formosa_read_elf(const char *path, uint64_t *size_out) {
   FILE *f = fopen(path, "rb");
-  if (f == NULL) return;
+  if (f == NULL) return NULL;
   long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
   char *elf = size > 0 && fseek(f, 0, SEEK_SET) == 0 ? malloc(size) : NULL;
-  if (elf != NULL && fread(elf, 1, size, f) == (size_t)size) {
-    pdata->elf = elf;
-    pdata->elf_size = size;
-  } else {
+  if (elf != NULL && fread(elf, 1, size, f) != (size_t)size) {
     free(elf);
+    elf = NULL;
   }
   fclose(f);
+  if (elf != NULL) *size_out = size;
+  return elf;
+}
+
+/* Make pdata's image match the program's cached ELF, then submit the kernel
+ * with its entry and trampoline PCs. The caller holds compile_lock. The file is
+ * read on every launch, as the target branch does, and uploaded only when it
+ * differs from pdata's image: another build with the same hash may have
+ * rewritten it. A failed read or upload leaves image_addr 0, so the next launch
+ * retries. A replaced image is freed at once; the next device command that
+ * could reuse its memory starts with a copy, which waits for submitted kernels
+ * to drain. */
+static cl_int formosa_upload_and_submit(cl_kernel kernel, cl_uint device_i,
+                                        formosa_program_data_t *pdata,
+                                        formosa_kernel_submit_args_t *args,
+                                        FsaCompletionToken *token) {
+  char path[POCL_MAX_PATHNAME_LENGTH];
+  if (pocl_fsa_get_elf_name(kernel->program, device_i, path) != 0) {
+    POCL_MSG_ERR("pocl_formosa_run: failed to resolve kernel ELF path\n");
+    return CL_INVALID_PROGRAM_EXECUTABLE;
+  }
+  POCL_MSG_PRINT_INFO("elf path: %s\n", path);
+
+  uint64_t elf_size = 0;
+  char *elf = formosa_read_elf(path, &elf_size);
+  if (elf != NULL && pdata->image_addr != 0 &&
+      (elf_size != pdata->elf_size || memcmp(elf, pdata->elf, elf_size))) {
+    if (fsa_free((void *)(uintptr_t)pdata->image_addr) != 0)
+      POCL_MSG_ERR("pocl_formosa_run: image free failed\n");
+    pdata->image_addr = 0;
+  }
+  if (elf != NULL && pdata->image_addr == 0) {
+    free(pdata->elf);
+    pdata->elf = elf;
+    pdata->elf_size = elf_size;
+    elf = NULL;
+    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
+  }
+  free(elf);
+  if (pdata->image_addr == 0) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
+    return formosa_hal_error(CL_OUT_OF_RESOURCES);
+  }
+
+  /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
+   * lookup failure. */
+  uint64_t start_off =
+      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, "_start");
+  if (start_off == UINT64_MAX) {
+    POCL_MSG_ERR("pocl_formosa_run: _start symbol not found in kernel ELF\n");
+    return CL_INVALID_PROGRAM_EXECUTABLE;
+  }
+  args->info.kernel_entry = start_off + pdata->image_addr;
+  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", args->info.kernel_entry);
+
+  /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
+   * and runs <kernel>_trampolined. */
+  char *trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
+  if (trampoline_name == NULL) return CL_OUT_OF_HOST_MEMORY;
+  sprintf(trampoline_name, "%s_wrapper", kernel->name);
+  uint64_t tramp_off =
+      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, trampoline_name);
+  if (tramp_off == UINT64_MAX) {
+    POCL_MSG_ERR("pocl_formosa_run: trampoline symbol %s not found\n",
+                 trampoline_name);
+    free(trampoline_name);
+    return CL_INVALID_PROGRAM_EXECUTABLE;
+  }
+  free(trampoline_name);
+  args->info.kernel_trampoline = tramp_off + pdata->image_addr;
+  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", args->info.kernel_trampoline);
+
+  if (pocl_fsa_submit_with_backpressure(formosa_submit_kernel, (void *)args,
+                                        token) != kFsaCommandSubmitAccepted) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel launch failed\n");
+    return formosa_hal_error(CL_OUT_OF_RESOURCES);
+  }
+  return CL_SUCCESS;
 }
 
 /* Execute an NDRange on Formosa. Returns an OpenCL error code; does not
@@ -548,7 +623,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   void *device_image_descriptors = NULL;
   void *device_printf_buffer_addr = NULL;
   void *device_printf_position_addr = NULL;
-  char *trampoline_name = NULL;
   char *host_printf_buffer = NULL;
 
   uint32_t num_groups = 1;
@@ -812,62 +886,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   free(host_kargs_base_ptr);
   host_kargs_base_ptr = NULL;
 
-  // upload the program image once; launches share it, so globals persist
-  char sz_program_fsabin[POCL_MAX_PATHNAME_LENGTH];
-  err = pocl_fsa_get_elf_name(program, device_i, sz_program_fsabin);
-  if (err != 0) {
-    POCL_MSG_ERR("pocl_formosa_run: failed to resolve kernel ELF path\n");
-    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-    goto FAIL;
-  }
-  POCL_MSG_PRINT_INFO("elf path: %s\n", sz_program_fsabin);
-  POCL_LOCK(dd->compile_lock);
-  // Post-build normally read the ELF already; read the file if it could not.
-  // A failed read or upload leaves image_addr 0, so the next launch retries.
-  if (pdata->elf == NULL) formosa_read_elf(pdata, sz_program_fsabin);
-  if (pdata->image_addr == 0)
-    pocl_fsa_upload_kernel(pdata->elf, pdata->elf_size, &pdata->image_addr);
-  uint64_t image_addr = pdata->image_addr;
-  POCL_UNLOCK(dd->compile_lock);
-  if (image_addr == 0) {
-    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
-    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
-    goto FAIL;
-  }
-
-  /* _start is placed at .org 0x0 — address 0 is valid. UINT64_MAX means
-   * lookup failure. */
-  uint64_t start_off =
-      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, "_start");
-  if (start_off == UINT64_MAX) {
-    POCL_MSG_ERR("pocl_formosa_run: _start symbol not found in kernel ELF\n");
-    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-    goto FAIL;
-  }
-  uintptr_t entry_pc = start_off + image_addr;
-  POCL_MSG_PRINT_INFO("entry_pc: %lx\n", entry_pc);
-
-  trampoline_name = malloc(strlen(kernel->name) + sizeof("_wrapper"));
-  if (trampoline_name == NULL) {
-    errcode = CL_OUT_OF_HOST_MEMORY;
-    goto FAIL;
-  }
-  /* <kernel>_wrapper writes the work-item CSRs the kernel reads, if any,
-   * and runs <kernel>_trampolined. */
-  sprintf(trampoline_name, "%s_wrapper", kernel->name);
-  uint64_t tramp_off =
-      pocl_fsa_get_symbol_pc(pdata->elf, pdata->elf_size, trampoline_name);
-  if (tramp_off == UINT64_MAX) {
-    POCL_MSG_ERR("pocl_formosa_run: trampoline symbol %s not found\n",
-                 trampoline_name);
-    errcode = CL_INVALID_PROGRAM_EXECUTABLE;
-    goto FAIL;
-  }
-  uintptr_t trampoline_pc = tramp_off + image_addr;
-  POCL_MSG_PRINT_INFO("trampoline_pc: %lx\n", trampoline_pc);
-  free(trampoline_name);
-  trampoline_name = NULL;
-
   // launch kernel execution
   FsaCompletionToken token = 0;
   formosa_kernel_submit_args_t submit_args;
@@ -893,21 +911,18 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
   submit_args.info.has_printf_meta = has_printf_meta;
   submit_args.info.enable_stack_remap =
       pocl_formosa_kernel_stack_remap_enabled(kernel, cmd->device) ? 1u : 0u;
-  submit_args.info.kernel_entry = entry_pc;
   submit_args.info.kernarg_address = fsa_kargs_buffer.buf_address;
-  submit_args.info.kernel_trampoline = trampoline_pc;
   submit_args.info.kernel_status = (FsaDeviceAddress)device_kernel_status_addr;
   /* Names the command in the simulator's device trace. */
   submit_args.info.label = kernel->name;
-  const FsaCommandSubmitStatus submit_status =
-      pocl_fsa_submit_with_backpressure(formosa_submit_kernel,
-                                        (void *)&submit_args, &token);
-
-  if (submit_status != kFsaCommandSubmitAccepted) {
-    POCL_MSG_ERR("pocl_formosa_run: kernel launch failed\n");
-    errcode = formosa_hal_error(CL_OUT_OF_RESOURCES);
-    goto FAIL;
-  }
+  // Upload the program image once; launches share it, so globals persist.
+  // The lock is held until the kernel is submitted, so no other launch can
+  // free this program's image or ELF before then.
+  POCL_LOCK(dd->compile_lock);
+  errcode =
+      formosa_upload_and_submit(kernel, device_i, pdata, &submit_args, &token);
+  POCL_UNLOCK(dd->compile_lock);
+  if (errcode != CL_SUCCESS) goto FAIL;
 
   /* Wait for execution to complete; terminal wait releases the token. */
   errcode =
@@ -972,7 +987,6 @@ static cl_int formosa_run_kernel(void *data, _cl_command_node *cmd) {
 
 FAIL:
   free(host_kargs_base_ptr);
-  free(trampoline_name);
   free(host_printf_buffer);
   if (device_args_buffer_addr) fsa_free(device_args_buffer_addr);
   if (device_image_descriptors) fsa_free(device_image_descriptors);
@@ -1074,21 +1088,9 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  // Link to a file of this build's own and read it there, so a build with the
-  // same hash in another process cannot swap the ELF before we read it. Then
-  // rename it to the cached path the target branch uses. If no such file can
-  // be made, link to the cached path directly, as the target branch does.
-  char own_elf[POCL_MAX_PATHNAME_LENGTH];
-  char *elf_path = pocl_mk_tempname(own_elf, fsa_program_bin, NULL, NULL) == 0
-                       ? own_elf
-                       : fsa_program_bin;
-  err = pocl_fsa_compile_program(pdata, elf_path, program->compiler_options,
+  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
+                                 program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
-  // If the read fails, the first launch reads the cached file instead.
-  if (err == CL_SUCCESS) formosa_read_elf(pdata, elf_path);
-  if (elf_path == own_elf &&
-      (err != CL_SUCCESS || pocl_rename(own_elf, fsa_program_bin) != 0))
-    pocl_remove(own_elf);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
 
   // setup_kernel_metadata ran before this hook.

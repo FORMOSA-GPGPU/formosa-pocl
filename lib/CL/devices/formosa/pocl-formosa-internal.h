@@ -34,12 +34,12 @@ typedef struct {
   int num_kernels;
   char *kernel_names;
   formosa_kernel_layout_t *kernel_layouts;
-  /* This build's ELF, read right after linking (or at the first launch if
-   * that read failed). Launches upload it and resolve entry PCs from these
-   * bytes, because another build can rewrite the cached file. */
+  /* The ELF bytes of the uploaded image. Each launch compares the cached file
+   * with them and uploads again only if they differ; entry PCs come from
+   * these bytes, so they always match the image. */
   char *elf;
   uint64_t elf_size;
-  /* Device address of the program image, uploaded on first launch. */
+  /* Device address of the program image; 0 until a launch uploads it. */
   uint64_t image_addr;
   /* Bytes consumed by firmware before entering the trampoline. */
   size_t arg_buffer_offset;
