@@ -15,6 +15,7 @@
 #include "formosa-memory.h"
 #include "formosa-util.h"
 #include "pocl-formosa-internal.h"
+#include "pocl_file_util.h"
 #include "pocl_llvm.h"
 #include "pocl_util.h"
 #include "spirv_queries.h"
@@ -1073,13 +1074,22 @@ int pocl_formosa_post_build_program(cl_program program, cl_uint device_i) {
     POCL_MSG_ERR("Get ELF name failed\n");
     goto POST_BUILD_PROGRAM_FINALLY;
   }
-  err = pocl_fsa_compile_program(pdata, fsa_program_bin,
-                                 program->compiler_options,
+  // Link to a file of this build's own and read it there, so a build with the
+  // same hash in another process cannot swap the ELF before we read it. Then
+  // rename it to the cached path the target branch uses. If no such file can
+  // be made, link to the cached path directly, as the target branch does.
+  char own_elf[POCL_MAX_PATHNAME_LENGTH];
+  char *elf_path = pocl_mk_tempname(own_elf, fsa_program_bin, NULL, NULL) == 0
+                       ? own_elf
+                       : fsa_program_bin;
+  err = pocl_fsa_compile_program(pdata, elf_path, program->compiler_options,
                                  program->llvm_irs[device_i], program->context);
+  // If the read fails, the first launch reads the cached file instead.
+  if (err == CL_SUCCESS) formosa_read_elf(pdata, elf_path);
+  if (elf_path == own_elf &&
+      (err != CL_SUCCESS || pocl_rename(own_elf, fsa_program_bin) != 0))
+    pocl_remove(own_elf);
   if (err != CL_SUCCESS) goto POST_BUILD_PROGRAM_FINALLY;
-  // Keep this build's ELF before another build with the same hash rewrites
-  // the file. If the read fails, the first launch reads the file instead.
-  formosa_read_elf(pdata, fsa_program_bin);
 
   // setup_kernel_metadata ran before this hook.
   const char *name = pdata->kernel_names;
