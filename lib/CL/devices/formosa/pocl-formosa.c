@@ -533,8 +533,9 @@ static char *formosa_read_elf(const char *path, uint64_t *size_out) {
  * with its entry and trampoline PCs. The caller holds compile_lock. The file is
  * read on every launch, as the target branch does, and uploaded only when it
  * differs from pdata's image: another build with the same hash may have
- * rewritten it. A failed read or upload leaves image_addr 0, so the next launch
- * retries. A replaced image is freed at once; the next device command that
+ * rewritten it. A failed read or upload fails this launch, as on the target
+ * branch; an uploaded image is kept, and the next launch reads the file again.
+ * A replaced image is freed at once; the next device command that
  * could reuse its memory starts with a copy, which waits for submitted kernels
  * to drain. */
 static cl_int formosa_upload_and_submit(cl_kernel kernel, cl_uint device_i,
@@ -550,13 +551,17 @@ static cl_int formosa_upload_and_submit(cl_kernel kernel, cl_uint device_i,
 
   uint64_t elf_size = 0;
   char *elf = formosa_read_elf(path, &elf_size);
-  if (elf != NULL && pdata->image_addr != 0 &&
+  if (elf == NULL) {
+    POCL_MSG_ERR("pocl_formosa_run: kernel upload failed\n");
+    return formosa_hal_error(CL_OUT_OF_RESOURCES);
+  }
+  if (pdata->image_addr != 0 &&
       (elf_size != pdata->elf_size || memcmp(elf, pdata->elf, elf_size))) {
     if (fsa_free((void *)(uintptr_t)pdata->image_addr) != 0)
       POCL_MSG_ERR("pocl_formosa_run: image free failed\n");
     pdata->image_addr = 0;
   }
-  if (elf != NULL && pdata->image_addr == 0) {
+  if (pdata->image_addr == 0) {
     free(pdata->elf);
     pdata->elf = elf;
     pdata->elf_size = elf_size;
