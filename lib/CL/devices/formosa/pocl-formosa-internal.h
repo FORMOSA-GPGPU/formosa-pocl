@@ -34,6 +34,13 @@ typedef struct {
   int num_kernels;
   char *kernel_names;
   formosa_kernel_layout_t *kernel_layouts;
+  /* The ELF bytes of the uploaded image. Each launch compares the cached file
+   * with them and uploads again only if they differ; entry PCs come from
+   * these bytes, so they always match the image. */
+  char *elf;
+  uint64_t elf_size;
+  /* Device address of the program image; 0 until a launch uploads it. */
+  uint64_t image_addr;
   /* Bytes consumed by firmware before entering the trampoline. */
   size_t arg_buffer_offset;
 } formosa_program_data_t;
@@ -80,9 +87,6 @@ typedef struct {
   size_t context_ref_count;
 
   size_t subgroup_size;
-
-  /* The kernel data buffer */
-  formosa_buffer_data_t *kernel_buffer;
 
   /* Message ID */
   uint64_t msg_id;

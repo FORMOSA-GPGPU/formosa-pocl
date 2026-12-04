@@ -504,26 +504,19 @@ int pocl_fsa_build_kernel(void *LLVMModule, char *BitcodePath,
   return CL_SUCCESS;
 }
 
-uint64_t pocl_fsa_get_symbol_pc(const char *ELFPath, const char *SymbolName) {
+uint64_t pocl_fsa_get_symbol_pc(const char *ELFData, size_t ELFSize,
+                                const char *SymbolName) {
   /* 0 is a valid symbol address (Formosa kernels place _start at .org 0x0).
    * Use UINT64_MAX as the not-found / error sentinel. */
-  if (ELFPath == nullptr || SymbolName == nullptr) {
+  if (ELFData == nullptr || SymbolName == nullptr) {
     POCL_MSG_ERR("pocl_fsa_get_symbol_pc: invalid arguments\n");
     return UINT64_MAX;
   }
 
-  auto BufferOrError = llvm::MemoryBuffer::getFile(std::string(ELFPath));
-  if (!BufferOrError) {
-    POCL_MSG_ERR("pocl_fsa_get_symbol_pc: failed to open ELF file %s\n",
-                 ELFPath);
-    return UINT64_MAX;
-  }
-
   auto ObjOrError = llvm::object::ObjectFile::createELFObjectFile(
-      BufferOrError.get()->getMemBufferRef());
+      llvm::MemoryBufferRef(llvm::StringRef(ELFData, ELFSize), "formosa-elf"));
   if (!ObjOrError) {
-    POCL_MSG_ERR("pocl_fsa_get_symbol_pc: failed to parse ELF file %s\n",
-                 ELFPath);
+    POCL_MSG_ERR("pocl_fsa_get_symbol_pc: failed to parse ELF\n");
     llvm::consumeError(ObjOrError.takeError());
     return UINT64_MAX;
   }
@@ -558,6 +551,6 @@ uint64_t pocl_fsa_get_symbol_pc(const char *ELFPath, const char *SymbolName) {
       return AddrOrError.get();
     }
   }
-  POCL_MSG_PRINT_LLVM("Symbol %s not found in %s\n", SymbolName, ELFPath);
+  POCL_MSG_PRINT_LLVM("Symbol %s not found in the ELF\n", SymbolName);
   return UINT64_MAX;
 }
