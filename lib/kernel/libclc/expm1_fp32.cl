@@ -32,8 +32,8 @@ _CL_OVERLOADABLE vtype expm1(vtype x) {
     const vtype R_LOG2_BY_64_LD = (vtype)0x1.620000p-7f;  // log2/64 lead: 0.0108032227
     const vtype R_LOG2_BY_64_TL = (vtype)0x1.c85fdep-16f; // log2/64 tail: 0.0000272020388
 
-    utype xi = as_utype(x);
-    itype n = convert_itype(x * R_64_BY_LOG2);
+    vtype bounded_x = ((x >= X_MIN) & (x <= X_MAX)) ? x : (vtype)0;
+    itype n = convert_itype(bounded_x * R_64_BY_LOG2);
     vtype fn = convert_vtype(n);
 
     utype j = as_utype(n & (itype)0x3f);

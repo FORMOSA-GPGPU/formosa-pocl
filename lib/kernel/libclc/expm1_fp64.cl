@@ -61,7 +61,8 @@ _CL_OVERLOADABLE vtype expm1(vtype x) {
     z1 = (y >= (vtype)0x1.0p-7) ? z1g : z1;
 
     // Now assume outside interval around 0
-    itype n = convert_itype(x * sixtyfour_by_lnof2);
+    vtype bounded_x = ((x >= min_expm1_arg) & (x <= max_expm1_arg)) ? x : (vtype)0;
+    itype n = convert_itype(bounded_x * sixtyfour_by_lnof2);
     uinttype j = convert_uinttype(n & (itype)0x3f);
     itype m = n >> 6;
 
