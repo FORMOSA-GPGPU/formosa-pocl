@@ -30,19 +30,21 @@ set(KERNEL_SOURCES ${SOURCES_GENERIC} ${FORMOSA_MATH_SOURCES})
 foreach(FILE printf.c printf_base.c get_local_id.c get_local_size.c get_group_id.c
     get_global_size.c get_num_groups.c get_work_dim.c get_global_id.c
     get_global_offset.c get_linear_id.cl barrier.ll erf.cl erfc.cl fdim.cl
-    nextafter.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
-    log1p.cl sinpi.cl cospi.cl tanpi.cl)
+    nextafter.cl normalize.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
+    log1p.cl sinpi.cl cospi.cl tanpi.cl expm1.cl hypot.cl ilogb.cl logb.cl modf.cl
+    remainder.cl remquo.cl tgamma.cl)
   list(REMOVE_ITEM KERNEL_SOURCES "${FILE}")
 endforeach()
 
 foreach(FILE get_local_id.cl get_local_size.cl get_group_id.cl get_global_size.cl
   barrier.cl get_num_groups.cl get_work_dim.cl get_global_id.cl get_global_offset.cl
   get_linear_id.cl erfF.cl erfD.cl erfcF.cl erfcD.cl subgroup_function.cl kernel_clock.cl lgamma.cl
-  cbrt.cl libclc.cl)
+  cbrt.cl libclc.cl tgamma.cl)
   list(APPEND KERNEL_SOURCES "formosa/${FILE}")
 endforeach()
 
 list(APPEND KERNEL_SOURCES
+  "libclc/normalize.cl"
   "libclc/vtables_fp32.cl"
   "libclc/vtables_fp64.cl"
   "libclc-pocl/fdim.cl"
@@ -166,7 +168,12 @@ set(LIBCLC_KERNEL_DEPEND_HEADERS "")
 foreach(FILE misc.h vtables.h vtables_macros.h ep_log_fp64.cl
     singlevec.h sincos_helpers_fp32.h sincos_helpers_fp64.h ep_log.h
     acosh_fp32.cl acosh_fp64.cl asinh_fp32.cl asinh_fp64.cl
-    atanh_fp32.cl atanh_fp64.cl log1p_fp32.cl log1p_fp64.cl)
+    atanh_fp32.cl atanh_fp64.cl log1p_fp32.cl log1p_fp64.cl
+    ocml_helpers.h remainder_base_fp32.cl remainder_base_fp64.cl
+    expm1_fp32.cl expm1_fp64.cl hypot_fp32.cl hypot_fp64.cl
+    ilogb_fp32.cl ilogb_fp64.cl logb_fp32.cl logb_fp64.cl
+    frfrexp_fp32.cl frfrexp_fp64.cl expfrexp_fp32.cl expfrexp_fp64.cl
+    remainder_fp32.cl remainder_fp64.cl remquo_fp32.cl remquo_fp64.cl)
   list(APPEND LIBCLC_KERNEL_DEPEND_HEADERS "${CMAKE_SOURCE_DIR}/lib/kernel/libclc/${FILE}")
 endforeach()
 

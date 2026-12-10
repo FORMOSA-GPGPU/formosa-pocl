@@ -31,11 +31,11 @@ _CL_OVERLOADABLE vtype hypot(vtype x, vtype y)
     itype yexp = as_itype(uy >> (utype)EXPSHIFTBITS_DP64);
     y = as_vtype(uy);
 
-    int c = (xexp > (itype)(EXPBIAS_DP64 + 500) | (yexp > (itype)(EXPBIAS_DP64 + 500));
+    int c = (xexp > (itype)(EXPBIAS_DP64 + 500)) | (yexp > (itype)(EXPBIAS_DP64 + 500));
     vtype preadjust = c ? (vtype)0x1.0p-600 : (vtype)1.0;
     vtype postadjust = c ? (vtype)0x1.0p+600 : (vtype)1.0;
 
-    c = (xexp < (itype)(EXPBIAS_DP64 - 500) | (yexp < (itype)(EXPBIAS_DP64 - 500));
+    c = (xexp < (itype)(EXPBIAS_DP64 - 500)) | (yexp < (itype)(EXPBIAS_DP64 - 500));
     preadjust = c ? (vtype)0x1.0p+600 : preadjust;
     postadjust = c ? (vtype)0x1.0p-600 : postadjust;
 
