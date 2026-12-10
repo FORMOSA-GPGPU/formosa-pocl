@@ -30,9 +30,10 @@ _CL_OVERLOADABLE vtype sinpi(vtype x)
     itype xsgn = ix & (itype)SIGNBIT_SP32;
     ix ^= xsgn;
     vtype ax = as_vtype(ix);
-    vtype iaxv = trunc(ax);
+    vtype r = ax < (vtype)0x1p24f ? ax : (vtype)0;
+    vtype iaxv = trunc(r);
     itype iaxi = convert_itype(iaxv);
-    vtype r = ax - iaxv;
+    r -= iaxv;
     itype xodd = xsgn ^ ((iaxi & (itype)0x1) << 31);
 
     // Initialize with return for +-Inf and NaN
