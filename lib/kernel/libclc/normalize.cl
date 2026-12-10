@@ -25,7 +25,7 @@
 
 
 _CL_OVERLOADABLE float normalize(float p) {
-  return sign(p);
+  return isnan(p) ? p : sign(p);
 }
 
 _CL_OVERLOADABLE float2 normalize(float2 p) {
@@ -93,7 +93,7 @@ _CL_OVERLOADABLE float4 normalize(float4 p) {
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
 
 _CL_OVERLOADABLE double normalize(double p) {
-  return sign(p);
+  return isnan(p) ? p : sign(p);
 }
 
 _CL_OVERLOADABLE double2 normalize(double2 p) {

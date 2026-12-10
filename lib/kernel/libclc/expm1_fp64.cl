@@ -107,5 +107,5 @@ _CL_OVERLOADABLE vtype expm1(vtype x) {
     z = (x > max_expm1_arg) ? as_vtype((itype)PINFBITPATT_DP64) : z;
     z = (x < min_expm1_arg) ? (vtype)-1.0 : z;
 
-    return z;
+    return x == (vtype)0 ? x : z;
 }

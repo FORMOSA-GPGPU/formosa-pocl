@@ -41,9 +41,12 @@ tgamma(float x)
             ret = fma(p, pt, p);
             ret = x > 0x1.18521ep+5f ? INFINITY : ret;
         } else {
-            float s = sinpi(x);
-            float p = s*x*t2*t1*t1;
-            ret = -sqrtpiby2*d / fma(p, pt, p);
+            float n = rint(x);
+            float s = sinpi(x - n);
+            if ((int)n & 1)
+                s = -s;
+            float p = s*x*t2*t1;
+            ret = (-sqrtpiby2*d / fma(p, pt, p)) / t1;
             ret = x < -42.0f ? 0.0f : ret;
         }
     } else {
