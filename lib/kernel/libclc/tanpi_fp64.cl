@@ -27,8 +27,9 @@ _CL_OVERLOADABLE vtype tanpi(vtype x) {
   itype xnsgn = xsgn ^ (itype)0x8000000000000000LL;
   ix ^= xsgn;
   vtype absx = fabs (x);
-  itype iax = convert_itype (absx);
-  vtype r = absx - convert_vtype (iax);
+  vtype r = absx < (vtype)0x1p53 ? absx : (vtype)0;
+  itype iax = convert_itype (r);
+  r -= convert_vtype (iax);
   itype xodd
     = xsgn
       ^ as_itype ((iax & (itype)0x1) != (itype)0 ? (itype)0x8000000000000000LL

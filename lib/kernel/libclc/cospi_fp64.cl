@@ -28,9 +28,10 @@ _CL_OVERLOADABLE vtype cospi(vtype x) {
 
     itype ix = as_itype(x) & (itype)EXSIGNBIT_DP64;
     vtype ax = as_vtype(ix);
-    vtype iaxv = trunc(ax);
+    vtype r = ax < (vtype)0x1p53 ? ax : (vtype)0;
+    vtype iaxv = trunc(r);
     itype iaxi = convert_itype(iaxv);
-    vtype r = ax - iaxv;
+    r -= iaxv;
     itype xodd = ((iaxi & (itype)1) << 63);
 
     // Initialize with return for +-Inf and NaN

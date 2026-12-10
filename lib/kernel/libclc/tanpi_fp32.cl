@@ -27,8 +27,9 @@ _CL_OVERLOADABLE vtype tanpi(vtype x) {
   itype xnsgn = xsgn ^ (itype)SIGNBIT_SP32;
   ix ^= xsgn;
   vtype absx = fabs (x);
-  itype iax = convert_itype (absx);
-  vtype r = absx - convert_vtype (iax);
+  vtype r = absx < (vtype)0x1p24f ? absx : (vtype)0;
+  itype iax = convert_itype (r);
+  r -= convert_vtype (iax);
   itype xodd = xsgn
                ^ as_itype ((iax & (itype)0x1) != (itype)0 ? (itype)SIGNBIT_SP32
                                                           : (itype)0);

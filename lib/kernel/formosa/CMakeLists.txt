@@ -31,7 +31,7 @@ foreach(FILE printf.c printf_base.c get_local_id.c get_local_size.c get_group_id
     get_global_size.c get_num_groups.c get_work_dim.c get_global_id.c
     get_global_offset.c get_linear_id.cl barrier.ll erf.cl erfc.cl fdim.cl
     nextafter.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
-    log1p.cl)
+    log1p.cl sinpi.cl cospi.cl tanpi.cl)
   list(REMOVE_ITEM KERNEL_SOURCES "${FILE}")
 endforeach()
 
@@ -46,7 +46,11 @@ list(APPEND KERNEL_SOURCES
   "libclc/vtables_fp32.cl"
   "libclc/vtables_fp64.cl"
   "libclc-pocl/fdim.cl"
-  "libclc-pocl/nextafter.cl")
+  "libclc-pocl/nextafter.cl"
+  "libclc-pocl/sincos_helpers.cl"
+  "libclc-pocl/sinpi.cl"
+  "libclc-pocl/cospi.cl"
+  "libclc-pocl/tanpi.cl")
 
 list(APPEND KERNEL_SOURCES
   get_image_array_size.cl get_image_channel_data_type.cl
@@ -160,6 +164,7 @@ list(APPEND DEVICE_CL_FLAGS ${FORMOSA_DEVICE_FEATURE_DEFINES})
 
 set(LIBCLC_KERNEL_DEPEND_HEADERS "")
 foreach(FILE misc.h vtables.h vtables_macros.h ep_log_fp64.cl
+    singlevec.h sincos_helpers_fp32.h sincos_helpers_fp64.h ep_log.h
     acosh_fp32.cl acosh_fp64.cl asinh_fp32.cl asinh_fp64.cl
     atanh_fp32.cl atanh_fp64.cl log1p_fp32.cl log1p_fp64.cl)
   list(APPEND LIBCLC_KERNEL_DEPEND_HEADERS "${CMAKE_SOURCE_DIR}/lib/kernel/libclc/${FILE}")
