@@ -179,6 +179,7 @@ void pocl_formosa_init_device_ops(struct pocl_device_ops *ops) {
   ops->flush = pocl_formosa_flush;
   ops->notify = pocl_formosa_notify;
   ops->broadcast = pocl_broadcast;
+  ops->get_synchronized_timestamps = pocl_driver_get_synchronized_timestamps;
 
   ops->read = pocl_formosa_read;
   ops->write = pocl_formosa_write;
