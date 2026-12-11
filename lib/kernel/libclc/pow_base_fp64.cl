@@ -24,11 +24,14 @@ MATH_MANGLE(pow)(vtype x, vtype y)
 {
 
     vtype ax = BUILTIN_ABS_F64(x);
+    vtype log_arg = ax;
 
 #if defined(COMPILING_POWN)
     vtype y = convert_vtype(ny);
 #elif defined(COMPILING_ROOTN)
-    v2type y = rcp(convert_vtype(ny));
+    inttype exponent = (ny == (inttype)0) ? (inttype)1 : ny;
+    v2type y = rcp (convert_vtype (exponent));
+    log_arg = ((ax > (vtype)0.0) SV_AND isfinite (ax)) ? ax : (vtype)1.0;
 #else
     vtype ay = BUILTIN_ABS_F64(y);
     // flush denorm y to zero
@@ -36,7 +39,7 @@ MATH_MANGLE(pow)(vtype x, vtype y)
     y = (is_denorm) ? as_vtype(as_itype(y) & (itype)SIGNBIT_DP64) : y;
 #endif
 
-    vtype ret = MATH_PRIVATE(expep)(omul(y, MATH_PRIVATE(epln)(ax)));
+    vtype ret = MATH_PRIVATE (expep) (omul (y, MATH_PRIVATE (epln) (log_arg)));
 
 #if defined(COMPILING_POWN) || defined(COMPILING_ROOTN)
     itype nyi = convert_itype(ny);
