@@ -32,7 +32,7 @@ foreach(FILE printf.c printf_base.c get_local_id.c get_local_size.c get_group_id
     get_global_offset.c get_linear_id.cl barrier.ll erf.cl erfc.cl fdim.cl
     nextafter.cl normalize.cl kernel_clock.cl lgamma.cl acosh.cl asinh.cl atanh.cl cbrt.cl
     log1p.cl sinpi.cl cospi.cl tanpi.cl expm1.cl hypot.cl ilogb.cl logb.cl modf.cl
-    remainder.cl remquo.cl tgamma.cl)
+    remainder.cl remquo.cl rootn.cl tgamma.cl)
   list(REMOVE_ITEM KERNEL_SOURCES "${FILE}")
 endforeach()
 
@@ -173,6 +173,9 @@ foreach(FILE misc.h vtables.h vtables_macros.h ep_log_fp64.cl
     expm1_fp32.cl expm1_fp64.cl hypot_fp32.cl hypot_fp64.cl
     ilogb_fp32.cl ilogb_fp64.cl logb_fp32.cl logb_fp64.cl
     frfrexp_fp32.cl frfrexp_fp64.cl expfrexp_fp32.cl expfrexp_fp64.cl
+    ocml_helpers_impl.cl
+    pow_helpers_fp32.cl pow_helpers_fp64.cl pow_base_fp32.cl pow_base_fp64.cl
+    rootn_fp32.cl rootn_fp64.cl
     remainder_fp32.cl remainder_fp64.cl remquo_fp32.cl remquo_fp64.cl)
   list(APPEND LIBCLC_KERNEL_DEPEND_HEADERS "${CMAKE_SOURCE_DIR}/lib/kernel/libclc/${FILE}")
 endforeach()
