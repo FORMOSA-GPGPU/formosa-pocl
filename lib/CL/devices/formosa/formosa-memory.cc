@@ -155,8 +155,24 @@ cl_int formosa_memory_copy_rows(pocl_mem_identifier *dst_mem, void *dst_host,
   if ((dst_mem == nullptr && dst_host == nullptr) ||
       (src_mem == nullptr && src_host == nullptr))
     return CL_INVALID_VALUE;
-  for (size_t z = 0; z < region[2]; ++z) {
-    for (size_t y = 0; y < region[1]; ++y) {
+  size_t rows = region[1];
+  size_t slices = region[2];
+  if (row_bytes != 0 && rows != 0 && slices != 0 &&
+      (rows == 1 ||
+       (src_row_pitch == row_bytes && dst_row_pitch == row_bytes)) &&
+      rows <= SIZE_MAX / row_bytes) {
+    const size_t slice_bytes = rows * row_bytes;
+    if ((slices == 1 ||
+         (src_slice_pitch == slice_bytes && dst_slice_pitch == slice_bytes)) &&
+        slices <= SIZE_MAX / slice_bytes) {
+      row_bytes = slices * slice_bytes;
+      rows = 1;
+      slices = 1;
+    }
+  }
+
+  for (size_t z = 0; z < slices; ++z) {
+    for (size_t y = 0; y < rows; ++y) {
       size_t dst_offset = dst_base + z * dst_slice_pitch + y * dst_row_pitch;
       size_t src_offset = src_base + z * src_slice_pitch + y * src_row_pitch;
       uint64_t dst_addr, src_addr;
