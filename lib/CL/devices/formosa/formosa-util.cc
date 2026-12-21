@@ -448,8 +448,10 @@ int pocl_fsa_compile_program(formosa_program_data_t *program_data,
   POCL_MSG_PRINT_LLVM("Running \"%s\"\n", ss_cmd.str().c_str());
   err = exec(ss_cmd.str().c_str(), ss_out);
   if (err != 0) {
-    POCL_MSG_ERR("%s\n", ss_out.str().c_str());
-    return err;
+    // err is a wait status, not an OpenCL error code.
+    POCL_MSG_ERR("Linking the kernel program failed (status %d)\n%s\n", err,
+                 ss_out.str().c_str());
+    return CL_BUILD_PROGRAM_FAILURE;
   }
 
   if (POCL_DEBUGGING_ON) {
@@ -462,9 +464,10 @@ int pocl_fsa_compile_program(formosa_program_data_t *program_data,
     POCL_MSG_PRINT_LLVM("Running \"%s\"\n", ss_cmd.str().c_str());
     err = exec(ss_cmd.str().c_str(), ss_out);
     if (err != 0) {
-      POCL_MSG_ERR("%s\n", ss_out.str().c_str());
-      return err;
+      POCL_MSG_ERR("Disassembling the kernel program failed (status %d)\n%s\n",
+                   err, ss_out.str().c_str());
+      return CL_BUILD_PROGRAM_FAILURE;
     }
   }
-  return 0;
+  return CL_SUCCESS;
 }
