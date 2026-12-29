@@ -155,6 +155,8 @@ cl_int formosa_memory_copy_rows(pocl_mem_identifier *dst_mem, void *dst_host,
   if ((dst_mem == nullptr && dst_host == nullptr) ||
       (src_mem == nullptr && src_host == nullptr))
     return CL_INVALID_VALUE;
+  // Firmware uses a fixed deadline for each DMA phase.
+  constexpr size_t kMaxCoalescedCopyBytes = 1024 * 1024;
   size_t rows = region[1];
   size_t slices = region[2];
   if (row_bytes != 0 && rows != 0 && slices != 0 &&
@@ -164,7 +166,7 @@ cl_int formosa_memory_copy_rows(pocl_mem_identifier *dst_mem, void *dst_host,
     const size_t slice_bytes = rows * row_bytes;
     if ((slices == 1 ||
          (src_slice_pitch == slice_bytes && dst_slice_pitch == slice_bytes)) &&
-        slices <= SIZE_MAX / slice_bytes) {
+        slices <= kMaxCoalescedCopyBytes / slice_bytes) {
       row_bytes = slices * slice_bytes;
       rows = 1;
       slices = 1;
