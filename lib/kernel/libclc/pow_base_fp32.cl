@@ -24,10 +24,16 @@ MATH_MANGLE(pow)(vtype x, vtype y)
 {
 
     vtype ax = BUILTIN_ABS_F32(x);
+    vtype log_arg = ax;
 
 #if defined(COMPILING_POWN) || defined(COMPILING_ROOTN)
-    itype nyh = ny & (itype)0xffff0000;
-    v2type y = fadd(convert_vtype(nyh), convert_vtype(ny - nyh));
+    itype exponent = ny;
+#if defined(COMPILING_ROOTN)
+    exponent = (ny == (itype)0) ? (itype)1 : ny;
+    log_arg = ((ax > vZERO_SP32) SV_AND isfinite (ax)) ? ax : vONE_SP32;
+#endif
+    itype nyh = exponent & (itype)0xffff0000;
+    v2type y = fadd (convert_vtype (nyh), convert_vtype (exponent - nyh));
 #if defined(COMPILING_ROOTN)
     y = rcp(y);
 #endif
@@ -38,7 +44,7 @@ MATH_MANGLE(pow)(vtype x, vtype y)
     y = (is_denorm) ? as_vtype(as_itype(y) & (itype)SIGNBIT_SP32) : y;
 #endif
 
-    vtype ret = MATH_PRIVATE(expep)(omul(y, MATH_PRIVATE(epln)(ax)));
+    vtype ret = MATH_PRIVATE (expep) (omul (y, MATH_PRIVATE (epln) (log_arg)));
 
 #if defined(COMPILING_POWN) || defined(COMPILING_ROOTN)
     itype is_odd = (ny << 31);
@@ -75,6 +81,7 @@ MATH_MANGLE(pow)(vtype x, vtype y)
 #elif defined(COMPILING_ROOTN)
     ret = (SV_NOT(is_odd) SV_AND (x < vZERO_SP32)) ? vNAN_SP32 : ret;
     ret = (ny == (itype)0) ? vNAN_SP32 : ret;
+    ret = isnan (x) ? x : ret;
 #endif
 
     return ret;

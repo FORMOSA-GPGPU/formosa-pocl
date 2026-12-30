@@ -26,6 +26,8 @@
 #include "../libclc/misc.h"
 #include "../libclc/vtables.h"
 
+DEFINE_EXPR_V_VI (rootn, rootn (a, (jtype)b))
+
 DEFINE_EXPR_V_VVV (fnma, fma (-a, b, c))
 
 DEFINE_EXPR_V_VPV (modf, ({
@@ -53,22 +55,22 @@ DEFINE_EXPR_V_VPV (modf, ({
   VECTOR_OVERLOAD (NAME, TYPE, 8)                                              \
   VECTOR_OVERLOAD (NAME, TYPE, 16)
 
-#define BINARY_VECTOR_OVERLOAD(NAME, TYPE, WIDTH)                              \
-  TYPE##WIDTH _CL_OVERLOADABLE NAME(TYPE##WIDTH x, TYPE##WIDTH y)               \
-  {                                                                          \
+#define BINARY_VECTOR_OVERLOAD(NAME, TYPE, YTYPE, WIDTH)                      \
+  TYPE##WIDTH _CL_OVERLOADABLE NAME (TYPE##WIDTH x, YTYPE##WIDTH y)           \
+  {                                                                           \
     TYPE##WIDTH result;                                                       \
-    _Pragma("clang loop unroll(disable)")                                     \
-    for (int i = 0; i < WIDTH; ++i)                                            \
-      result[i] = NAME(x[i], y[i]);                                            \
+    _Pragma ("clang loop unroll(disable)") for (int i = 0; i < WIDTH; ++i)    \
+      result[i]                                                               \
+      = NAME (x[i], y[i]);                                                    \
     return result;                                                            \
   }
 
-#define BINARY_VECTOR_OVERLOADS(NAME, TYPE)                                    \
-  BINARY_VECTOR_OVERLOAD(NAME, TYPE, 2)                                       \
-  BINARY_VECTOR_OVERLOAD(NAME, TYPE, 3)                                       \
-  BINARY_VECTOR_OVERLOAD(NAME, TYPE, 4)                                       \
-  BINARY_VECTOR_OVERLOAD(NAME, TYPE, 8)                                       \
-  BINARY_VECTOR_OVERLOAD(NAME, TYPE, 16)
+#define BINARY_VECTOR_OVERLOADS(NAME, TYPE, YTYPE)                            \
+  BINARY_VECTOR_OVERLOAD (NAME, TYPE, YTYPE, 2)                               \
+  BINARY_VECTOR_OVERLOAD (NAME, TYPE, YTYPE, 3)                               \
+  BINARY_VECTOR_OVERLOAD (NAME, TYPE, YTYPE, 4)                               \
+  BINARY_VECTOR_OVERLOAD (NAME, TYPE, YTYPE, 8)                               \
+  BINARY_VECTOR_OVERLOAD (NAME, TYPE, YTYPE, 16)
 
 #define REMQUO_VECTOR_OVERLOAD(TYPE, WIDTH)                                   \
   TYPE##WIDTH _CL_OVERLOADABLE remquo(TYPE##WIDTH x, TYPE##WIDTH y,             \
@@ -127,6 +129,14 @@ DEFINE_EXPR_V_VPV (modf, ({
 #include "../libclc/logb_fp32.cl"
 #include "../libclc/frfrexp_fp32.cl"
 #include "../libclc/expfrexp_fp32.cl"
+#include "../libclc/ocml_helpers.h"
+#define FLOAT_SPECIALIZATION
+#define HAVE_FMA32 1
+#include "../libclc/ocml_helpers_impl.cl"
+#undef HAVE_FMA32
+#undef FLOAT_SPECIALIZATION
+#include "../libclc/pow_helpers_fp32.cl"
+#include "../libclc/rootn_fp32.cl"
 #include "../libclc/remainder_fp32.cl"
 #undef X_GT_Y
 #undef X_LT_Y
@@ -163,8 +173,9 @@ VECTOR_OVERLOADS (atanh, float)
 VECTOR_OVERLOADS (tgamma, float)
 VECTOR_OVERLOADS (expm1, float)
 VECTOR_OVERLOADS (logb, float)
-BINARY_VECTOR_OVERLOADS(hypot, float)
-BINARY_VECTOR_OVERLOADS(remainder, float)
+BINARY_VECTOR_OVERLOADS (hypot, float, float)
+BINARY_VECTOR_OVERLOADS (rootn, float, int)
+BINARY_VECTOR_OVERLOADS (remainder, float, float)
 IMPLEMENT_BUILTIN_K_V(ilogb, int2, float2, lo, hi)
 IMPLEMENT_BUILTIN_K_V(ilogb, int3, float3, lo, s2)
 IMPLEMENT_BUILTIN_K_V(ilogb, int4, float4, lo, hi)
@@ -200,6 +211,14 @@ REMQUO_OVERLOADS(float)
 #include "../libclc/logb_fp64.cl"
 #include "../libclc/frfrexp_fp64.cl"
 #include "../libclc/expfrexp_fp64.cl"
+#include "../libclc/ocml_helpers.h"
+#define DOUBLE_SPECIALIZATION
+#define HAVE_FMA64 1
+#include "../libclc/ocml_helpers_impl.cl"
+#undef HAVE_FMA64
+#undef DOUBLE_SPECIALIZATION
+#include "../libclc/pow_helpers_fp64.cl"
+#include "../libclc/rootn_fp64.cl"
 #include "../libclc/remainder_fp64.cl"
 #undef X_GT_Y
 #undef X_LT_Y
@@ -236,8 +255,9 @@ VECTOR_OVERLOADS (atanh, double)
 VECTOR_OVERLOADS (tgamma, double)
 VECTOR_OVERLOADS (expm1, double)
 VECTOR_OVERLOADS (logb, double)
-BINARY_VECTOR_OVERLOADS(hypot, double)
-BINARY_VECTOR_OVERLOADS(remainder, double)
+BINARY_VECTOR_OVERLOADS (hypot, double, double)
+BINARY_VECTOR_OVERLOADS (rootn, double, int)
+BINARY_VECTOR_OVERLOADS (remainder, double, double)
 IMPLEMENT_BUILTIN_K_V(ilogb, int2, double2, lo, hi)
 IMPLEMENT_BUILTIN_K_V(ilogb, int3, double3, lo, s2)
 IMPLEMENT_BUILTIN_K_V(ilogb, int4, double4, lo, hi)
